@@ -19,7 +19,6 @@ dependencies = [
 [dependency-groups]
 dev = [
     "pytest>=8",
-    "python-dotenv>=1.2.4",
 ]
 
 [build-system]

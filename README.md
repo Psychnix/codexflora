@@ -36,6 +36,17 @@ It is safe to run any time: it starts PostgreSQL if needed, creates the `plant_d
 database, and writes `.env` from `.env.example`. Login uses the local Unix socket, so no
 password is involved.
 
+Shortcuts, run from the repository root:
+
+| Command | What it does |
+|---|---|
+| `make db` | start PostgreSQL and create the database if needed |
+| `make migrate-up` | apply all migrations |
+| `make migrate-down` | revert the most recent migration |
+| `make migrate-new name=<short_name>` | create a migration from model changes |
+| `make migrate-current` | show the revision the database is at |
+| `make test` | run the tests |
+
 ## Layout
 
 `src/plant_dataset/` (db · adapters · ingestion · api · resolution · curation) · `alembic/` ·

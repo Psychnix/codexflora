@@ -3,19 +3,20 @@
 Needs the database from scripts/dev_db.sh. Without any DATABASE_URL the test is skipped with a
 visible reason; with one that cannot be reached, it fails.
 """
-import os
 from pathlib import Path
 
 import psycopg
 import pytest
-from dotenv import dotenv_values
+
+from plant_dataset.db.settings import MissingDatabaseURL, database_url
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _database_url():
-    url = os.environ.get("DATABASE_URL") or dotenv_values(REPO_ROOT / ".env").get("DATABASE_URL")
-    if not url:
+    try:
+        url = database_url(REPO_ROOT / ".env")
+    except MissingDatabaseURL:
         pytest.skip("DATABASE_URL not set and no .env found: run scripts/dev_db.sh first")
     # SQLAlchemy URL (postgresql+psycopg://...) -> libpq URI for a plain psycopg connection.
     return url.replace("postgresql+psycopg://", "postgresql://", 1)

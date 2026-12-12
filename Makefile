@@ -1,0 +1,23 @@
+# Shortcuts for the local dataset database (DS0.3). Run from the repository root.
+ALEMBIC := uv run alembic
+
+.PHONY: db migrate-up migrate-down migrate-new migrate-current test
+
+db:  ## start PostgreSQL and create the dev database and .env if missing
+	scripts/dev_db.sh
+
+migrate-up:  ## apply every migration up to the newest
+	$(ALEMBIC) upgrade head
+
+migrate-down:  ## revert the most recent migration
+	$(ALEMBIC) downgrade -1
+
+migrate-new:  ## create a migration from model changes: make migrate-new name=add_taxa
+	@test -n "$(name)" || { echo "usage: make migrate-new name=<short_name>"; exit 1; }
+	$(ALEMBIC) revision --autogenerate -m "$(name)"
+
+migrate-current:  ## show the revision the database is at
+	$(ALEMBIC) current
+
+test:  ## run the test suite
+	uv run pytest
