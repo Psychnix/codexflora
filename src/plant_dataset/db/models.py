@@ -1,4 +1,5 @@
-"""Dataset tables. DS0.4: ``taxa`` and ``source_records``.
+"""Dataset tables. DS0.4: ``taxa``, ``source_records``. DS0.5: ``normalized_fields``,
+``manual_overrides``, ``provenance_field_log``.
 
 Column meanings follow Plant Dataset Subprogram §3 (the unified schema) and §5.2 (table structure).
 Most plant attributes from §3.1 are not columns: they live inside ``taxa.recommended_record`` (JSONB).
@@ -8,7 +9,18 @@ step with the database instead of trying to drop what they do not know about.
 import uuid
 from datetime import datetime
 
-from sqlalchemy import TIMESTAMP, CheckConstraint, ForeignKey, Index, Text, func, text
+from sqlalchemy import (
+    TIMESTAMP,
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    ForeignKey,
+    Identity,
+    Index,
+    Text,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -16,6 +28,9 @@ from plant_dataset.db.base import Base
 
 # §3.1: rank enum.
 TAXON_RANKS = ("species", "subspecies", "variety", "form", "cultivar", "hybrid")
+# §5.2: confidence of a value.
+CONFIDENCE_LEVELS = ("high", "medium", "low")
+_CONFIDENCE_CHECK = "confidence IN (" + ", ".join(f"'{c}'" for c in CONFIDENCE_LEVELS) + ")"
 
 
 class Taxon(Base):
@@ -86,4 +101,84 @@ class SourceRecord(Base):
         # source records (recommended-value computation, provenance) needs it, and PostgreSQL
         # does not index foreign keys automatically.
         Index("ix_source_records_taxon_id", "taxon_id"),
+    )
+
+
+class NormalizedField(Base):
+    """The recommended value of one field of one taxon, laid out flat for fast filtering (§5.4).
+
+    Recomputed from the recommended-value policies (§8); never edited by hand. The primary key
+    (one value per taxon and field) is an addition to §5.2, made in DS0.5.
+    """
+
+    __tablename__ = "normalized_fields"
+
+    taxon_id: Mapped[str] = mapped_column(Text, ForeignKey("taxa.taxon_id"), primary_key=True)
+    field_name: Mapped[str] = mapped_column(Text, primary_key=True)
+    field_value: Mapped[dict | list | str | int | float | bool] = mapped_column(JSONB)
+    confidence: Mapped[str] = mapped_column(Text)
+
+    __table_args__ = (
+        CheckConstraint(_CONFIDENCE_CHECK, name="confidence_allowed"),
+        # §5.3: trait-based filtering, the Candidate-Taxa Filter's workhorse. Its leading column
+        # also serves §5.2's "field_name indexed". A btree entry has a size limit and cannot answer
+        # "contains" for multi-valued fields: revisit at DS1.6a if the filter needs it.
+        Index("ix_normalized_fields_field_name_field_value", "field_name", "field_value"),
+    )
+
+
+class ManualOverride(Base):
+    """One curator correction. Never overwritten; reverting or replacing sets ``superseded_*``.
+
+    ``proposed_by`` and ``high_impact`` come from Curator Workflows §5.1 (not in §5.2); the
+    ``curator_id`` foreign key to ``curators`` follows with DS0.6.
+    """
+
+    __tablename__ = "manual_overrides"
+
+    override_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    taxon_id: Mapped[str] = mapped_column(Text, ForeignKey("taxa.taxon_id"))
+    field: Mapped[str] = mapped_column(Text)
+    previous_value: Mapped[dict | list | str | int | float | bool | None] = mapped_column(JSONB)
+    new_value: Mapped[dict | list | str | int | float | bool] = mapped_column(JSONB)
+    curator_id: Mapped[str] = mapped_column(Text)
+    # "human", or "claude-code-session-<id>" when Claude Code drafted the proposal.
+    proposed_by: Mapped[str] = mapped_column(Text, server_default=text("'human'"))
+    high_impact: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    timestamp: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=func.now())
+    rationale: Mapped[str | None] = mapped_column(Text)  # optional (Curator Workflows §1.2)
+    superseded_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    superseded_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("manual_overrides.override_id")
+    )
+
+    __table_args__ = (
+        # Not in spec §5.3; added in DS0.5: per-taxon reads of overrides (user-approved, as in DS0.4).
+        Index("ix_manual_overrides_taxon_id_field", "taxon_id", "field"),
+    )
+
+
+class ProvenanceFieldLog(Base):
+    """Which source contributed which value to which field of a taxon, and how reliable (§5.2).
+
+    A log: the same taxon, field and source can be observed more than once. ``log_id`` is an
+    addition to §5.2, made in DS0.5.
+    """
+
+    __tablename__ = "provenance_field_log"
+
+    log_id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    taxon_id: Mapped[str] = mapped_column(Text, ForeignKey("taxa.taxon_id"))
+    field: Mapped[str] = mapped_column(Text)
+    source_id: Mapped[str] = mapped_column(Text)
+    value: Mapped[dict | list | str | int | float | bool] = mapped_column(JSONB)
+    confidence: Mapped[str] = mapped_column(Text)
+    observed_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint(_CONFIDENCE_CHECK, name="confidence_allowed"),
+        # Not in spec §5.3; added in DS0.5: per-taxon reads of the provenance log.
+        Index("ix_provenance_field_log_taxon_id_field", "taxon_id", "field"),
     )
