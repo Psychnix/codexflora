@@ -11,8 +11,8 @@ from alembic import context
 from plant_dataset.db.base import Base
 from plant_dataset.db.settings import database_url
 
-# Model modules must be imported here so their tables are part of Base.metadata
-# (from DS0.4 on: `import plant_dataset.db.models  # noqa: F401`).
+# Model modules must be imported here so their tables are part of Base.metadata.
+import plant_dataset.db.models  # noqa: E402,F401
 
 config = context.config
 
