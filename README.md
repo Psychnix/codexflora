@@ -24,6 +24,18 @@ Subprogram §13.4).
 As sources are ingested they are attributed here and in `attribution/<source_id>.txt`, and
 every record carries its source chain (§13.2). None yet — pre-DS-1.
 
+## Local database
+
+The dataset service uses PostgreSQL. Create or start the local development database with:
+
+```
+scripts/dev_db.sh
+```
+
+It is safe to run any time: it starts PostgreSQL if needed, creates the `plant_dataset_dev`
+database, and writes `.env` from `.env.example`. Login uses the local Unix socket, so no
+password is involved.
+
 ## Layout
 
 `src/plant_dataset/` (db · adapters · ingestion · api · resolution · curation) · `alembic/` ·
