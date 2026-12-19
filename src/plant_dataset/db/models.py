@@ -1,5 +1,6 @@
 """Dataset tables. DS0.4: ``taxa``, ``source_records``. DS0.5: ``normalized_fields``,
-``manual_overrides``, ``provenance_field_log``.
+``manual_overrides``, ``provenance_field_log``. DS0.6: ``curators``, ``pending_resolution``,
+``dataset_releases``.
 
 Column meanings follow Plant Dataset Subprogram §3 (the unified schema) and §5.2 (table structure).
 Most plant attributes from §3.1 are not columns: they live inside ``taxa.recommended_record`` (JSONB).
@@ -17,17 +18,20 @@ from sqlalchemy import (
     ForeignKey,
     Identity,
     Index,
+    Integer,
     Text,
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from plant_dataset.db.base import Base
 
 # §3.1: rank enum.
 TAXON_RANKS = ("species", "subspecies", "variety", "form", "cultivar", "hybrid")
+# §4.5 / Curator Workflows §4.1: how a curator can resolve an unmatched name.
+PENDING_DECISIONS = ("match", "create_new", "skip")
 # §5.2: confidence of a value.
 CONFIDENCE_LEVELS = ("high", "medium", "low")
 _CONFIDENCE_CHECK = "confidence IN (" + ", ".join(f"'{c}'" for c in CONFIDENCE_LEVELS) + ")"
@@ -130,8 +134,7 @@ class NormalizedField(Base):
 class ManualOverride(Base):
     """One curator correction. Never overwritten; reverting or replacing sets ``superseded_*``.
 
-    ``proposed_by`` and ``high_impact`` come from Curator Workflows §5.1 (not in §5.2); the
-    ``curator_id`` foreign key to ``curators`` follows with DS0.6.
+    ``proposed_by`` and ``high_impact`` come from Curator Workflows §5.1 (not in §5.2).
     """
 
     __tablename__ = "manual_overrides"
@@ -143,7 +146,7 @@ class ManualOverride(Base):
     field: Mapped[str] = mapped_column(Text)
     previous_value: Mapped[dict | list | str | int | float | bool | None] = mapped_column(JSONB)
     new_value: Mapped[dict | list | str | int | float | bool] = mapped_column(JSONB)
-    curator_id: Mapped[str] = mapped_column(Text)
+    curator_id: Mapped[str] = mapped_column(Text, ForeignKey("curators.curator_id"))
     # "human", or "claude-code-session-<id>" when Claude Code drafted the proposal.
     proposed_by: Mapped[str] = mapped_column(Text, server_default=text("'human'"))
     high_impact: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
@@ -181,4 +184,83 @@ class ProvenanceFieldLog(Base):
         CheckConstraint(_CONFIDENCE_CHECK, name="confidence_allowed"),
         # Not in spec §5.3; added in DS0.5: per-taxon reads of the provenance log.
         Index("ix_provenance_field_log_taxon_id_field", "taxon_id", "field"),
+    )
+
+
+class Curator(Base):
+    """Who is responsible for corrections. Solo mode has exactly one row, ``operator`` (§9.5).
+
+    No email column: dropped at the user's request (decision D7). ``name`` is the display name
+    credited in release manifests (§9.5, §13.6). ``roles`` is unused in solo mode and reserved for
+    the path to multi-curator operation (Curator Workflows §10).
+    """
+
+    __tablename__ = "curators"
+
+    curator_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    name: Mapped[str] = mapped_column(Text)
+    active: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+    roles: Mapped[list[str]] = mapped_column(ARRAY(Text), server_default=text("'{}'::text[]"))
+
+
+class PendingResolution(Base):
+    """A source name the Name Resolution Service could not match, waiting for a curator (§4.5).
+
+    Unreviewed rows do not surface in queries. ``resolved_taxon_id``, ``reviewed_by``,
+    ``reviewed_at`` and ``rationale`` are additions to §5.2, made in DS0.6: without them the
+    database would not know which taxon a decision points at or who made it (and decision D7 backs
+    these decisions up). ``(source_id, raw_name)`` is deliberately not unique yet: DS0.11 decides.
+    """
+
+    __tablename__ = "pending_resolution"
+
+    pending_id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    source_id: Mapped[str] = mapped_column(Text)
+    raw_name: Mapped[str] = mapped_column(Text)
+    # The raw source record; for ambiguous names also the candidate matches.
+    source_record_payload: Mapped[dict] = mapped_column(JSONB)
+    added_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=func.now())
+    reviewed: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    reviewer_decision: Mapped[str | None] = mapped_column(Text)
+    resolved_taxon_id: Mapped[str | None] = mapped_column(Text, ForeignKey("taxa.taxon_id"))
+    reviewed_by: Mapped[str | None] = mapped_column(Text, ForeignKey("curators.curator_id"))
+    reviewed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    rationale: Mapped[str | None] = mapped_column(Text)  # optional (Curator Workflows §1.2)
+
+    __table_args__ = (
+        CheckConstraint(
+            "reviewer_decision IN (" + ", ".join(f"'{d}'" for d in PENDING_DECISIONS) + ")",
+            name="decision_allowed",
+        ),
+        # A decision exists exactly when the item is reviewed.
+        CheckConstraint(
+            "reviewed = (reviewer_decision IS NOT NULL)", name="reviewed_matches_decision"
+        ),
+        # match and create_new point at a taxon; skip and "still open" must not.
+        CheckConstraint(
+            "(reviewer_decision IS NOT NULL AND reviewer_decision IN ('match', 'create_new')) "
+            "= (resolved_taxon_id IS NOT NULL)",
+            name="taxon_matches_decision",
+        ),
+        # Not in spec §5.3; added in DS0.6: "is this name already queued?" and matching backed-up
+        # decisions to re-imported items after a rebuild (decision D7).
+        Index("ix_pending_resolution_source_id_raw_name", "source_id", "raw_name"),
+    )
+
+
+class DatasetRelease(Base):
+    """One row per published release (§5.2, §11.4); versions are plain semver (§11.5)."""
+
+    __tablename__ = "dataset_releases"
+
+    version: Mapped[str] = mapped_column(Text, primary_key=True)
+    released_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=func.now())
+    contributing_sources: Mapped[list | dict] = mapped_column(JSONB)
+    schema_version: Mapped[str] = mapped_column(Text)
+    taxon_count: Mapped[int] = mapped_column(Integer)
+    manifest: Mapped[dict] = mapped_column(JSONB)
+
+    __table_args__ = (
+        CheckConstraint("version ~ '^[0-9]+\\.[0-9]+\\.[0-9]+$'", name="version_semver"),
+        CheckConstraint("taxon_count >= 0", name="taxon_count_nonnegative"),
     )
