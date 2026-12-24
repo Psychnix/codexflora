@@ -1,6 +1,6 @@
 """Dataset tables. DS0.4: ``taxa``, ``source_records``. DS0.5: ``normalized_fields``,
 ``manual_overrides``, ``provenance_field_log``. DS0.6: ``curators``, ``pending_resolution``,
-``dataset_releases``.
+``dataset_releases``. DS0.8: ``taxon_synonyms``.
 
 Column meanings follow Plant Dataset Subprogram §3 (the unified schema) and §5.2 (table structure).
 Most plant attributes from §3.1 are not columns: they live inside ``taxa.recommended_record`` (JSONB).
@@ -44,6 +44,8 @@ class Taxon(Base):
 
     taxon_id: Mapped[str] = mapped_column(Text, primary_key=True)
     scientific_name: Mapped[str] = mapped_column(Text)
+    # Author citation, e.g. "Mill." (§3.1); tells homonyms apart. Column added in DS0.8.
+    scientific_name_authority: Mapped[str | None] = mapped_column(Text)
     family: Mapped[str] = mapped_column(Text)
     genus: Mapped[str] = mapped_column(Text)
     rank: Mapped[str] = mapped_column(Text)
@@ -70,6 +72,8 @@ class Taxon(Base):
             postgresql_using="gin",
             postgresql_ops={"scientific_name": "gin_trgm_ops"},
         ),
+        # Case-insensitive exact name match (§4.3), added in DS0.8.
+        Index("ix_taxa_scientific_name_lower", text("lower(scientific_name)")),
         # §5.3: aesthetic and region queries.
         Index(
             "ix_taxa_style_aesthetics",
@@ -263,4 +267,26 @@ class DatasetRelease(Base):
     __table_args__ = (
         CheckConstraint("version ~ '^[0-9]+\\.[0-9]+\\.[0-9]+$'", name="version_semver"),
         CheckConstraint("taxon_count >= 0", name="taxon_count_nonnegative"),
+    )
+
+
+class TaxonSynonym(Base):
+    """A scientific synonym that redirects to an accepted taxon (§4.3). Added in DS0.8."""
+
+    __tablename__ = "taxon_synonyms"
+
+    synonym_id: Mapped[str] = mapped_column(Text, primary_key=True)  # WFO id of the synonym name
+    taxon_id: Mapped[str] = mapped_column(Text, ForeignKey("taxa.taxon_id"))  # the accepted taxon
+    scientific_name: Mapped[str] = mapped_column(Text)
+    authority: Mapped[str | None] = mapped_column(Text)
+
+    __table_args__ = (
+        Index("ix_taxon_synonyms_taxon_id", "taxon_id"),
+        Index("ix_taxon_synonyms_scientific_name_lower", text("lower(scientific_name)")),
+        Index(
+            "ix_taxon_synonyms_scientific_name_trgm",
+            "scientific_name",
+            postgresql_using="gin",
+            postgresql_ops={"scientific_name": "gin_trgm_ops"},
+        ),
     )
