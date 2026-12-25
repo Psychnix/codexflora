@@ -28,3 +28,6 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Downloaded source archives (reproducible from pinned releases)
+/data/

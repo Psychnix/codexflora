@@ -8,8 +8,8 @@ garden design platform.
 
 ## Status
 
-Pre-DS-1 — scaffolding only. No plant data yet; the first sources (World Flora Online,
-USDA PLANTS, Wikidata) land in DS-1.
+Pre-DS-1. The taxonomic backbone (World Flora Online) can be loaded into a local database; this
+repository holds the code, not the data. Trait sources (USDA PLANTS, Wikidata) follow in DS-1.
 
 ## License & share-alike
 
@@ -22,7 +22,10 @@ Subprogram §13.4).
 ## Attribution
 
 As sources are ingested they are attributed here and in `attribution/<source_id>.txt`, and
-every record carries its source chain (§13.2). None yet — pre-DS-1.
+every record carries its source chain (§13.2).
+
+- **World Flora Online** — taxonomy and synonyms, release 2026-12, CC0 1.0,
+  [doi:10.5281/zenodo.25488478](https://doi.org/10.5281/zenodo.25488478)
 
 ## Local database
 
@@ -45,6 +48,7 @@ Shortcuts, run from the repository root:
 | `make migrate-down` | revert the most recent migration |
 | `make migrate-new name=<short_name>` | create a migration from model changes |
 | `make migrate-current` | show the revision the database is at |
+| `make load-wfo` | download World Flora Online (about 125 MB) and load it into an empty, migrated database; `LIMIT=1000` loads only the first 1000 taxa |
 | `make test` | run the tests |
 
 ## Layout

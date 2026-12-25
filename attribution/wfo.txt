@@ -1,0 +1,8 @@
+World Flora Online (WFO)
+Source id: wfo
+Release: World Flora Online Plant List December 2026 (2026-12), https://doi.org/10.5281/zenodo.25488478
+License: CC0 1.0 (public domain dedication), as published on Zenodo
+Used for: accepted names, authorities, family, genus, rank and synonyms
+
+The World Flora Online Consortium et al. (2026). World Flora Online Plant List December 2026. Zenodo.
+https://www.worldfloraonline.org
