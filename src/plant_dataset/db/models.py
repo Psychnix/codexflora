@@ -1,6 +1,6 @@
 """Dataset tables. DS0.4: ``taxa``, ``source_records``. DS0.5: ``normalized_fields``,
 ``manual_overrides``, ``provenance_field_log``. DS0.6: ``curators``, ``pending_resolution``,
-``dataset_releases``. DS0.8: ``taxon_synonyms``.
+``dataset_releases``. DS0.8: ``taxon_synonyms``. DS0.10: ``taxa.taxonomic_status``.
 
 Column meanings follow Plant Dataset Subprogram §3 (the unified schema) and §5.2 (table structure).
 Most plant attributes from §3.1 are not columns: they live inside ``taxa.recommended_record`` (JSONB).
@@ -30,6 +30,8 @@ from plant_dataset.db.base import Base
 
 # §3.1: rank enum.
 TAXON_RANKS = ("species", "subspecies", "variety", "form", "cultivar", "hybrid")
+# WFO's own verdict on a name: "unchecked" means no expert has placed it yet (DS0.10).
+TAXONOMIC_STATUSES = ("accepted", "unchecked")
 # §4.5 / Curator Workflows §4.1: how a curator can resolve an unmatched name.
 PENDING_DECISIONS = ("match", "create_new", "skip")
 # §5.2: confidence of a value.
@@ -49,6 +51,8 @@ class Taxon(Base):
     family: Mapped[str] = mapped_column(Text)
     genus: Mapped[str] = mapped_column(Text)
     rank: Mapped[str] = mapped_column(Text)
+    # Unchecked names count less than accepted names and synonyms when names are resolved.
+    taxonomic_status: Mapped[str] = mapped_column(Text, server_default=text("'accepted'"))
     # The computed recommended values (§8), filled from DS0.16 on.
     recommended_record: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
     schema_version: Mapped[str] = mapped_column(Text)
@@ -57,6 +61,10 @@ class Taxon(Base):
     __table_args__ = (
         CheckConstraint(
             "rank IN (" + ", ".join(f"'{r}'" for r in TAXON_RANKS) + ")", name="rank_allowed"
+        ),
+        CheckConstraint(
+            "taxonomic_status IN (" + ", ".join(f"'{s}'" for s in TAXONOMIC_STATUSES) + ")",
+            name="taxonomic_status_allowed",
         ),
         # §5.3: taxonomic browsing. Also serves family-only queries.
         Index("ix_taxa_family_genus", "family", "genus"),

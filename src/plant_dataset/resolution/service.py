@@ -6,11 +6,15 @@ fuzzy match on names and synonyms, then the source's own record id. When in doub
 
 Fuzzy matching takes two steps. pg_trgm similarity finds candidates through the index; edit distance
 (Levenshtein, §4.3) judges them. Similarity alone cannot: a one-letter typo and a different species
-score alike. Only a single candidate exactly one edit away counts as a match.
+score alike. Only a single candidate exactly one edit away counts as a match, and never one in another
+genus if the genus asked for exists.
+
+Accepted names win over synonyms, and both over names WFO has not checked. The hybrid sign may be missing
+or superfluous. An authority picks between equal names and vetoes a fuzzy match it does not fit.
 """
 from collections.abc import Callable
 from contextlib import AbstractContextManager
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select, text
@@ -21,14 +25,17 @@ from plant_dataset.db.session import get_session
 from plant_dataset.resolution.names import (
     ParsedName,
     edit_distance,
+    hybrid_variants,
     looks_like_authority,
     parse_name,
     same_authority,
+    without_hybrid_sign,
 )
 
-# To be calibrated against the loaded backbone in DS0.10.
+# Checked against the loaded backbone in DS0.10.
 CANDIDATE_THRESHOLD = 0.5  # trigram similarity below this: not a candidate
 MAX_MATCH_DISTANCE = 1  # edits (typos) a fuzzy hit may have and still count as a match
+UNCHECKED_CONFIDENCE = 0.85  # exact hit on a name WFO has not checked
 MAX_CANDIDATES = 5
 _SEARCH_LIMIT = 20  # candidates fetched by similarity before ranking by edit distance
 
@@ -52,6 +59,18 @@ class NameResolutionResponse(BaseModel):
     status: Literal["matched", "ambiguous", "unmatched"]
     matches: list[NameMatch] = []
     notes: str | None = None
+
+
+class _Candidate(NamedTuple):
+    match: NameMatch
+    distance: int
+    precedence: int  # 0 accepted name, 1 synonym, 2 unchecked name
+    name: str  # the stored name that is similar, possibly a synonym
+    authority: str | None
+
+
+def _genus(name: str) -> str:
+    return without_hybrid_sign(name).split(" ", 1)[0]
 
 
 def _response(matches: list[NameMatch], notes: str | None = None, *, matched: bool | None = None):
@@ -87,106 +106,149 @@ class NameResolutionService:
 
     def _resolve_name(self, session, request, parsed: ParsedName) -> NameResolutionResponse:
         authority = request.authority_hint or parsed.authority
-        exact = self._exact_match(session, parsed.full_name)
-        synonyms = self._synonym_match(session, parsed.full_name)
-        if exact or synonyms:
-            return self._decide_exact(exact, synonyms, authority, request.rank_hint)
+        variants = [] if parsed.cultivar else hybrid_variants(parsed.full_name)
+        # In order of precedence; the first non-empty group wins unless the authority says otherwise.
+        groups = [
+            *self._exact_match(session, [parsed.full_name], "accepted"),
+            *self._exact_match(session, variants, "accepted"),
+            *self._exact_match(session, [parsed.full_name, *variants], "unchecked"),
+        ]
+        if any(groups):
+            return self._decide_exact(groups, authority, parsed.authority)
+        if " " not in without_hybrid_sign(parsed.name) and not parsed.cultivar:
+            return NameResolutionResponse(status="unmatched", notes="genus only; the dataset holds species and below")
 
         ranked = self._fuzzy_match(session, parsed)
-        fuzzy = [match for match, _ in ranked]
+        fuzzy = [c.match for c in ranked[:MAX_CANDIDATES]]
         if parsed.cultivar:
             if fuzzy:
                 return _response(fuzzy, "similar cultivar names only", matched=False)
             # A cultivar is never silently mapped to its species; the species is only suggested.
-            species = self._exact_match(session, parsed.name) or self._synonym_match(session, parsed.name)
+            species = next((g for g in self._exact_match(session, [parsed.name], "accepted") if g), [])
             suggestions = [m.model_copy(update={"match_type": "fuzzy", "confidence": 0.5}) for m, _ in species]
             return _response(suggestions, "cultivar not registered; species is a suggestion only", matched=False)
         if not fuzzy:
             return NameResolutionResponse(status="unmatched")
-        if authority and not looks_like_authority(authority):
+        if parsed.authority and not looks_like_authority(parsed.authority):
             # Might be an unquoted cultivar name: suggest, do not match.
-            return _response(fuzzy, f"similar names; trailing text {authority!r} is unexplained", matched=False)
-        close = [match for match, distance in ranked if distance <= self.max_match_distance]
-        if len(close) == 1:
-            return _response(close, "fuzzy match")
-        return _response(fuzzy, "similar names only", matched=False)
+            return _response(fuzzy, f"similar names; trailing text {parsed.authority!r} is unexplained", matched=False)
+        return self._decide_fuzzy(session, parsed, ranked, fuzzy, authority)
 
-    def _decide_exact(self, exact, synonyms, authority, rank_hint) -> NameResolutionResponse:
-        candidates = exact or synonyms  # accepted names take precedence over synonyms
+    def _decide_exact(self, groups, authority, trailing) -> NameResolutionResponse:
+        def citing(author):
+            cited = [[(m, a) for m, a in group if a and same_authority(a, author)] for group in groups]
+            return next((group for group in cited if group), None)
+
+        candidates = next(group for group in groups if group)
         notes = None
+        if trailing and not looks_like_authority(trailing) and not citing(trailing):
+            # Could just as well be an unquoted cultivar name ("... angustifolia Hidcote").
+            return _response(
+                list({m.taxon_id: m for m, _ in candidates}.values()),
+                f"trailing text {trailing!r} is neither a known authority nor shaped like one",
+                matched=False,
+            )
         if authority:
-            cited = [
-                [(m, a) for m, a in group if a and same_authority(a, authority)] for group in (exact, synonyms)
-            ]
-            if cited[0] or cited[1]:
-                candidates = cited[0] or cited[1]
-            elif not looks_like_authority(authority):
-                # Could just as well be an unquoted cultivar name ("... angustifolia Hidcote").
-                return _response(
-                    [m for m, _ in candidates],
-                    f"trailing text {authority!r} is neither a known authority nor shaped like one",
-                    matched=False,
-                )
+            if cited := citing(authority):
+                candidates = cited
             elif any(a for _, a in candidates):
                 notes = f"authority {authority!r} differs from the stored one"
-                candidates = [(m.model_copy(update={"confidence": 0.9}), a) for m, a in candidates]
+                candidates = [(m.model_copy(update={"confidence": min(m.confidence, 0.9)}), a) for m, a in candidates]
         matches = list({m.taxon_id: m for m, _ in candidates}.values())
         if len(matches) > 1:
             return _response(matches, "several taxa carry this name", matched=False)
         return _response(matches, notes)
 
-    def _exact_match(self, session: Session, name: str) -> list[tuple[NameMatch, str | None]]:
-        """Accepted names equal to ``name`` (ignoring case), each with its stored authority."""
+    def _decide_fuzzy(self, session, parsed, ranked, fuzzy, authority) -> NameResolutionResponse:
+        """A typo counts as a match only if exactly one taxon of the best kind is close enough."""
+        close = [c for c in ranked if c.distance <= self.max_match_distance]
+        genus = _genus(parsed.name)
+        if any(_genus(c.name) != genus for c in close) and session.scalar(
+            select(Taxon.taxon_id).where(Taxon.genus == genus, Taxon.taxonomic_status == "accepted").limit(1)
+        ):
+            # The genus is spelled correctly, so a name in another genus is another plant.
+            close = [c for c in close if _genus(c.name) == genus]
+        best = min((c.precedence for c in close), default=None)
+        close = [c for c in close if c.precedence == best]
+        if len({c.match.taxon_id for c in close}) != 1:
+            return _response(fuzzy, "similar names only", matched=False)
+        stored = [c.authority for c in close if c.authority]
+        if authority and stored and not any(same_authority(a, authority) for a in stored):
+            return _response(fuzzy, f"similar name, but authority {authority!r} differs", matched=False)
+        return _response([close[0].match], "fuzzy match")
+
+    def _exact_match(self, session: Session, names: list[str], status: str) -> list[list[tuple[NameMatch, str | None]]]:
+        """Taxa of this status called one of ``names`` (ignoring case), each with the stored authority.
+
+        Returns one group for "unchecked", and two for "accepted": the names themselves, then synonyms
+        redirected to their accepted taxon, with the synonym's authority.
+        """
+        accepted = status == "accepted"
+        if not names:
+            return [[], []] if accepted else [[]]
+        lowered = [n.lower() for n in names]
         rows = session.execute(
             select(Taxon.taxon_id, Taxon.scientific_name, Taxon.scientific_name_authority)
-            .where(func.lower(Taxon.scientific_name) == name.lower())
+            .where(func.lower(Taxon.scientific_name).in_(lowered), Taxon.taxonomic_status == status)
             .order_by(Taxon.taxon_id)
         )
-        return [
-            (NameMatch(taxon_id=t, scientific_name=n, match_type="exact", confidence=1.0), a) for t, n, a in rows
-        ]
-
-    def _synonym_match(self, session: Session, name: str) -> list[tuple[NameMatch, str | None]]:
-        """Synonyms equal to ``name``, redirected to the accepted taxon; authority is the synonym's."""
-        rows = session.execute(
-            select(Taxon.taxon_id, Taxon.scientific_name, TaxonSynonym.authority)
-            .join(TaxonSynonym, TaxonSynonym.taxon_id == Taxon.taxon_id)
-            .where(func.lower(TaxonSynonym.scientific_name) == name.lower())
-            .order_by(Taxon.taxon_id)
-        )
-        return [
-            (NameMatch(taxon_id=t, scientific_name=n, match_type="synonym", confidence=0.95), a)
+        confidence = 1.0 if accepted else UNCHECKED_CONFIDENCE
+        groups = [[
+            (NameMatch(taxon_id=t, scientific_name=n, match_type="exact", confidence=confidence), a)
             for t, n, a in rows
-        ]
+        ]]
+        if accepted:
+            rows = session.execute(
+                select(Taxon.taxon_id, Taxon.scientific_name, TaxonSynonym.authority)
+                .join(TaxonSynonym, TaxonSynonym.taxon_id == Taxon.taxon_id)
+                .where(func.lower(TaxonSynonym.scientific_name).in_(lowered))
+                .order_by(Taxon.taxon_id)
+            )
+            groups.append([
+                (NameMatch(taxon_id=t, scientific_name=n, match_type="synonym", confidence=0.95), a)
+                for t, n, a in rows
+            ])
+        return groups
 
-    def _fuzzy_match(self, session: Session, parsed: ParsedName) -> list[tuple[NameMatch, int]]:
-        """Candidates on accepted names and synonyms with their edit distance, best first, one per taxon."""
+    def _fuzzy_match(self, session: Session, parsed: ParsedName) -> list["_Candidate"]:
+        """Similar accepted names, synonyms and unchecked names, closest first."""
         # Local to this transaction; the ``%`` operator below uses the trigram indexes.
         session.execute(
             text("SELECT set_config('pg_trgm.similarity_threshold', :t, true)"),
             {"t": str(self.candidate_threshold)},
         )
-        name = parsed.full_name
-        found: list[tuple[NameMatch, int]] = []
-        for column, joined in ((Taxon.scientific_name, False), (TaxonSynonym.scientific_name, True)):
-            query = select(Taxon.taxon_id, Taxon.scientific_name, column).where(column.op("%")(name))
-            if joined:
+        name = without_hybrid_sign(parsed.full_name)
+        found: list[_Candidate] = []
+        for column, authority, is_synonym in (
+            (Taxon.scientific_name, Taxon.scientific_name_authority, False),
+            (TaxonSynonym.scientific_name, TaxonSynonym.authority, True),
+        ):
+            query = select(
+                Taxon.taxon_id, Taxon.scientific_name, Taxon.taxonomic_status, column, authority
+            ).where(column.op("%")(name))
+            if is_synonym:
                 query = query.join(TaxonSynonym, TaxonSynonym.taxon_id == Taxon.taxon_id)
             if parsed.cultivar:
                 query = query.where(Taxon.rank == "cultivar")
             query = query.order_by(func.similarity(column, name).desc(), Taxon.taxon_id).limit(_SEARCH_LIMIT)
-            for taxon_id, accepted_name, matched_name in session.execute(query):
+            for taxon_id, accepted_name, status, matched_name, stored_authority in session.execute(query):
                 # A cultivar query needs a similar cultivar name, not just the same species.
                 if parsed.cultivar and edit_distance(parsed.cultivar, parse_name(matched_name).cultivar or "") > 2:
                     continue
-                distance = edit_distance(name, matched_name)
-                confidence = (1 - distance / max(len(name), len(matched_name))) * (0.98 if joined else 1.0)
-                found.append((NameMatch(taxon_id=taxon_id, scientific_name=accepted_name, match_type="fuzzy",
-                                        confidence=round(max(confidence, 0.0), 3)), distance))
-        best: dict[str, tuple[NameMatch, int]] = {}
-        for match, distance in sorted(found, key=lambda f: (f[1], -f[0].confidence, f[0].taxon_id)):
-            best.setdefault(match.taxon_id, (match, distance))
-        return list(best.values())[:MAX_CANDIDATES]
+                plain = without_hybrid_sign(matched_name)
+                distance = edit_distance(name, plain)
+                precedence = 1 if is_synonym else 0 if status == "accepted" else 2
+                confidence = (1 - distance / max(len(name), len(plain))) * (1.0, 0.98, UNCHECKED_CONFIDENCE)[precedence]
+                found.append(_Candidate(
+                    NameMatch(taxon_id=taxon_id, scientific_name=accepted_name, match_type="fuzzy",
+                              confidence=round(max(confidence, 0.0), 3)),
+                    distance, precedence, matched_name, stored_authority,
+                ))
+        found.sort(key=lambda c: (c.distance, c.precedence, c.match.taxon_id))
+        best: dict[str, _Candidate] = {}
+        for candidate in found:
+            best.setdefault(candidate.match.taxon_id, candidate)
+        return list(best.values())
 
     def _source_hint_match(self, session: Session, request: NameResolutionRequest) -> list[NameMatch]:
         """The taxon an earlier record with the same source and record id was filed under."""

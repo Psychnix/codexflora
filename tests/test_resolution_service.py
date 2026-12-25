@@ -15,10 +15,10 @@ def empty(migrated_engine):
     dispose_engines()
 
 
-def _taxon(taxon_id, name, authority=None, rank="species"):
+def _taxon(taxon_id, name, authority=None, rank="species", status="accepted"):
     genus = name.split()[0]
     return Taxon(taxon_id=taxon_id, scientific_name=name, scientific_name_authority=authority,
-                 family="Testaceae", genus=genus, rank=rank, schema_version="1.0.0")
+                 family="Testaceae", genus=genus, rank=rank, taxonomic_status=status, schema_version="1.0.0")
 
 
 @pytest.fixture
@@ -143,3 +143,74 @@ def test_two_names_one_edit_away_are_ambiguous(service):
 def test_misspelled_cultivar_is_suggested_not_matched(service):
     response = _resolve(service, "Lavandula angustifolia 'Hidcot'")
     assert response.status == "ambiguous" and _ids(response) == ["t-hidcote"]
+
+
+# --- DS0.10: rules added after measuring against the loaded backbone ---
+
+
+def _add(*rows):
+    with get_session() as session:
+        for row in rows:
+            session.add(row)
+            session.flush()
+
+
+def test_typo_prefers_the_accepted_name_over_a_synonym(service):
+    _add(_taxon("t-latifolia", "Lavandula latifolia", "Medik."),
+         TaxonSynonym(synonym_id="s-2", taxon_id="t-latifolia", scientific_name="Lavandula angustifolia",
+                      authority="Moench"))
+    response = _resolve(service, "Lavandula angustifola")
+    assert response.status == "matched" and _ids(response) == ["t-lavender"]
+
+
+@pytest.mark.parametrize("query, taxon", [
+    ("Malus domestica", "t-apple"), ("Malus x domestica", "t-apple"), ("Malus domestca", "t-apple"),
+    ("Calamagrostis x acutiflora", "t-reed"),
+])
+def test_hybrid_sign_may_be_missing_or_superfluous(service, query, taxon):
+    _add(_taxon("t-apple", "Malus × domestica", rank="hybrid"), _taxon("t-reed", "Calamagrostis acutiflora"))
+    response = _resolve(service, query)
+    assert response.status == "matched" and _ids(response) == [taxon]
+
+
+def test_exact_spelling_wins_over_the_hybrid_variant(service):
+    _add(_taxon("t-plain", "Mentha gentilis"), _taxon("t-hybrid", "Mentha × gentilis", rank="hybrid"))
+    assert _ids(_resolve(service, "Mentha gentilis")) == ["t-plain"]
+    assert _ids(_resolve(service, "Mentha x gentilis")) == ["t-hybrid"]
+
+
+def test_typo_does_not_jump_to_another_genus_if_the_genus_exists(service):
+    _add(_taxon("t-helicia", "Helicia microphylla"))
+    assert _ids(_resolve(service, "Felicia microphylla")) == ["t-helicia"]  # Felicia unknown: a typo
+    _add(_taxon("t-felicia", "Felicia amelloides"))
+    assert _resolve(service, "Felicia microphylla").status == "ambiguous"
+
+
+def test_genus_only_is_unmatched(service):
+    response = _resolve(service, "Rosa")
+    assert response.status == "unmatched" and "genus" in response.notes
+
+
+def test_authority_vetoes_a_fuzzy_match_it_does_not_fit(service):
+    assert _resolve(service, "Lavandula angustifola", authority_hint="Mill.").status == "matched"
+    response = _resolve(service, "Lavandula angustifola", authority_hint="Boiss.")
+    assert response.status == "ambiguous" and "differs" in response.notes
+
+
+def test_authority_field_is_never_taken_for_a_cultivar(service):
+    assert _resolve(service, "Lavandula angustifolia", authority_hint="Miller").status == "matched"
+
+
+def test_authority_field_does_not_hide_an_unquoted_cultivar(service):
+    assert _resolve(service, "Lavandula angustifolia Vera", authority_hint="Mill.").status == "ambiguous"
+
+
+def test_unchecked_name_matches_only_if_nothing_better_does(service):
+    _add(_taxon("t-nepeta", "Nepeta faassenii", "Bergmans ex Stearn", status="unchecked"),
+         _taxon("t-unchecked", "Lavandula angustifolia", "Willd.", status="unchecked"))
+    response = _resolve(service, "Nepeta x faassenii")
+    assert response.status == "matched" and _ids(response) == ["t-nepeta"]
+    assert response.matches[0].confidence == 0.85
+    assert _ids(_resolve(service, "Lavandula angustifolia")) == ["t-lavender"]
+    assert _ids(_resolve(service, "Lavandula angustifola")) == ["t-lavender"]
+    assert _ids(_resolve(service, "Lavandula angustifolia Willd.")) == ["t-unchecked"]

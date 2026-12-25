@@ -138,6 +138,7 @@ class WfoAdapter(SourceAdapter):
             "species_epithet": parsed["species_epithet"],
             "infraspecific_epithet": parsed["infraspecific_epithet"],
             "rank": rank,
+            "taxonomic_status": "accepted" if parsed["status"] == "Accepted" else "unchecked",
         }
         return {key: value for key, value in record.items() if value is not None}
 

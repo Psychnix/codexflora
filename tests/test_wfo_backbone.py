@@ -41,7 +41,7 @@ def test_normalize_maps_fields(adapter):
     assert _normalized(adapter, "wfo-0000224116") == {
         "taxon_id": "wfo-0000224116", "scientific_name": "Lavandula angustifolia",
         "scientific_name_authority": "Mill.", "family": "Lamiaceae", "genus": "Lavandula",
-        "species_epithet": "angustifolia", "rank": "species",
+        "species_epithet": "angustifolia", "rank": "species", "taxonomic_status": "accepted",
     }
 
 
@@ -67,13 +67,14 @@ def test_row_with_missing_columns_is_an_error(tmp_path):
 def test_load(adapter, migrated_engine):
     report = load_backbone(adapter, migrated_engine)
     assert report.records_fetched == 11
-    assert report.taxa == report.source_records == _count(migrated_engine, "taxa") == 4
-    assert _count(migrated_engine, "source_records") == 4
-    assert report.taxa_by_rank == {"species": 2, "subspecies": 1, "hybrid": 1}
+    assert report.taxa == report.source_records == _count(migrated_engine, "taxa") == 5
+    assert _count(migrated_engine, "source_records") == 5
+    assert report.taxa_by_rank == {"species": 3, "subspecies": 1, "hybrid": 1}
+    assert report.taxa_by_status == {"accepted": 4, "unchecked": 1}
     assert report.synonyms == _count(migrated_engine, "taxon_synonyms") == 1
     # Two genera and one subvariety are accepted but not loaded. Not linked: a genus synonym, and
     # Moench's Lavandula angustifolia, whose accepted species is not in the sample.
-    assert report.skipped == {"accepted, rank not loaded": 3, "status Unchecked": 1,
+    assert report.skipped == {"accepted, rank not loaded": 3,
                               "synonym, accepted taxon not loaded": 2}
     assert report.rows_with_replaced_characters == 0
     with migrated_engine.connect() as connection:
@@ -82,6 +83,34 @@ def test_load(adapter, migrated_engine):
             "WHERE source_id = 'wfo' AND source_record_native_id = 'wfo-0000224116'")).one()
     assert raw["namePublishedIn"].startswith("Gard. Dict.")
     assert normalized["rank"] == "species"
+
+
+HEADER = SAMPLE.splitlines()[0].decode().split("\t")
+
+
+def _row(wfo_id, name, author, status="Unchecked", family="Testaceae"):
+    values = {"taxonID": wfo_id, "scientificName": name, "scientificNameAuthorship": author, "family": family,
+              "taxonRank": "species", "taxonomicStatus": status, "genus": name.split()[0]}
+    return ("\t".join(values.get(column, "") for column in HEADER) + "\n").encode()
+
+
+def test_unchecked_names_are_loaded_once_and_only_if_new(tmp_path, migrated_engine):
+    """Made-up rows; the first unchecked one comes before the accepted name it repeats."""
+    rows = [_row("t-1", "Testa nota", "L."), _row("t-2", "Testa nota", "L.", "Accepted"),
+            _row("t-3", "Testa nota", "Mill."),  # same name, other author: another published name
+            _row("t-5", "Testa dubia", "(Aiton) Willd."), _row("t-4", "Testa dubia", "(Aiton)Willd"),
+            _row("t-6", "Testa sine", "L.", family="")]
+    report = load_backbone(_adapter(tmp_path, SAMPLE.splitlines(True)[0] + b"".join(rows)), migrated_engine)
+    with migrated_engine.connect() as connection:
+        stored = connection.execute(text("SELECT taxon_id, taxonomic_status FROM taxa ORDER BY 1")).all()
+    assert stored == [("t-2", "accepted"), ("t-3", "unchecked"), ("t-4", "unchecked")]
+    assert report.skipped == {"unchecked, repeats a loaded name and author": 2,
+                              "unchecked, no family or genus": 1}
+
+
+def test_unknown_status_is_an_error(tmp_path, migrated_engine):
+    with pytest.raises(ValueError, match="unknown status"):
+        load_backbone(_adapter(tmp_path, SAMPLE + _row("t-1", "Testa nota", "L.", "Doubtful")), migrated_engine)
 
 
 def test_loaded_names_resolve(adapter, migrated_engine):
@@ -100,14 +129,14 @@ def test_limit_loads_first_taxa_and_only_their_synonyms(adapter, migrated_engine
     report = load_backbone(adapter, migrated_engine, limit=3)
     # The fourth taxon is Salvia rosmarinus, so its synonym Rosmarinus officinalis stays out too.
     assert (report.taxa, report.source_records, report.synonyms) == (3, 3, 0)
-    assert report.skipped["over the limit"] == 1
+    assert report.skipped["over the limit"] == 2
 
 
 def test_second_load_is_refused(adapter, migrated_engine):
     load_backbone(adapter, migrated_engine)
     with pytest.raises(BackboneAlreadyLoaded):
         load_backbone(adapter, migrated_engine)
-    assert _count(migrated_engine, "taxa") == 4
+    assert _count(migrated_engine, "taxa") == 5
 
 
 def test_failure_stores_nothing(tmp_path, migrated_engine):
