@@ -1,7 +1,7 @@
 """DS0.8: splitting raw source names."""
 import pytest
 
-from plant_dataset.resolution.names import edit_distance, parse_name
+from plant_dataset.resolution.names import edit_distance, hybrid_variants, parse_name
 
 
 @pytest.mark.parametrize("raw, name, authority, cultivar", [
@@ -15,6 +15,9 @@ from plant_dataset.resolution.names import edit_distance, parse_name
     ("×Citrofortunella microcarpa", "× Citrofortunella microcarpa", None, None),
     ("Achillea millefolium L. subsp. millefolium", "Achillea millefolium subsp. millefolium", None, None),
     ("Brassica oleracea ssp capitata", "Brassica oleracea subsp. capitata", None, None),
+    ("Aconitum × teppneri Mucher nothosubsp. goetzii Starm.", "Aconitum × teppneri nothosubsp. goetzii", "Starm.", None),
+    ("Abies homolepis var. × umbellata", "Abies homolepis var. × umbellata", None, None),
+    ("Prunus avium subvar. flava", "Prunus avium subvar. flava", None, None),
     ("Rosa canina L. f.", "Rosa canina", "L. f.", None),
     ("Salvia de Vries", "Salvia", "de Vries", None),
     ("", "", None, None),
@@ -33,3 +36,13 @@ def test_parse_name(raw, name, authority, cultivar):
 ])
 def test_edit_distance(a, b, distance):
     assert edit_distance(a, b) == distance
+
+
+@pytest.mark.parametrize("name, variants", [
+    ("Malus domestica", ["Malus × domestica"]),
+    ("Malus × domestica", ["Malus domestica"]),
+    ("× Citrofortunella microcarpa", ["Citrofortunella microcarpa", "Citrofortunella × microcarpa"]),
+    ("Salvia", []),
+])
+def test_hybrid_variants(name, variants):
+    assert hybrid_variants(name) == variants

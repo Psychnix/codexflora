@@ -9,7 +9,10 @@ from dataclasses import dataclass
 
 # Infraspecific rank markers, normalised to the WFO spelling.
 _RANKS = {"subsp.": "subsp.", "subsp": "subsp.", "ssp.": "subsp.", "ssp": "subsp.",
-          "var.": "var.", "var": "var.", "f.": "f.", "forma": "f."}
+          "var.": "var.", "var": "var.", "f.": "f.", "forma": "f.",
+          "nothosubsp.": "nothosubsp.", "nothovar.": "nothovar.", "nothof.": "nothof.",
+          "subvar.": "subvar.", "subf.": "subf.", "convar.": "convar.", "prol.": "prol.", "lus.": "lus.",
+          "unranked": "unranked"}
 # Lower-case words that belong to an author citation, never to the name itself.
 _AUTHOR_WORDS = {"de", "da", "del", "den", "der", "du", "la", "le", "van", "von", "ex", "in", "et"}
 _EPITHET = re.compile(r"^[a-zäëïöüé][a-zäëïöüé-]*$")
@@ -62,7 +65,11 @@ def parse_name(raw: str) -> ParsedName:
         i = 0
         while i < len(tokens):
             rank = _RANKS.get(tokens[i])
-            if rank and i + 1 < len(tokens) and _is_epithet(tokens[i + 1]):
+            if rank and tokens[i + 1: i + 2] in (["×"], ["x"]) and len(tokens) > i + 2 and _is_epithet(tokens[i + 2]):
+                name += [rank, "×", tokens[i + 2]]
+                del tokens[i: i + 3]
+                authority = []
+            elif rank and i + 1 < len(tokens) and _is_epithet(tokens[i + 1]):
                 name += [rank, tokens[i + 1]]
                 del tokens[i: i + 2]
                 authority = []  # the citation before the rank belonged to the species
@@ -72,6 +79,17 @@ def parse_name(raw: str) -> ParsedName:
     else:
         authority = tokens
     return ParsedName(" ".join(name), " ".join(authority) or None, cultivar)
+
+
+def without_hybrid_sign(name: str) -> str:
+    return name.replace("× ", "")
+
+
+def hybrid_variants(name: str) -> list[str]:
+    """``name`` with the hybrid sign removed or added: sources often leave it out, WFO sometimes too."""
+    plain = without_hybrid_sign(name)
+    genus, _, rest = plain.partition(" ")
+    return [v for v in (plain, f"{genus} × {rest}" if rest else plain) if v != name]
 
 
 def same_authority(a: str, b: str) -> bool:

@@ -48,7 +48,7 @@ Shortcuts, run from the repository root:
 | `make migrate-down` | revert the most recent migration |
 | `make migrate-new name=<short_name>` | create a migration from model changes |
 | `make migrate-current` | show the revision the database is at |
-| `make load-wfo` | download World Flora Online (about 125 MB) and load it into an empty, migrated database; `LIMIT=1000` loads only the first 1000 taxa |
+| `make load-wfo` | download World Flora Online (about 125 MB) and load it into an empty, migrated database; `LIMIT=1000` loads only the first 1000 taxa. Names WFO has not checked are loaded with `taxonomic_status = 'unchecked'` |
 | `make test` | run the tests |
 
 ## Layout
