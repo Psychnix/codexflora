@@ -1,7 +1,7 @@
 # Shortcuts for the local dataset database (DS0.3). Run from the repository root.
 ALEMBIC := uv run alembic
 
-.PHONY: db migrate-up migrate-down migrate-new migrate-current test
+.PHONY: db migrate-up migrate-down migrate-new migrate-current load-wfo test
 
 db:  ## start PostgreSQL and create the dev database and .env if missing
 	scripts/dev_db.sh
@@ -18,6 +18,9 @@ migrate-new:  ## create a migration from model changes: make migrate-new name=ad
 
 migrate-current:  ## show the revision the database is at
 	$(ALEMBIC) current
+
+load-wfo:  ## load the World Flora Online backbone into an empty database: make load-wfo [LIMIT=1000]
+	uv run python -m plant_dataset.ingestion.wfo_backbone $(if $(LIMIT),--limit $(LIMIT))
 
 test:  ## run the test suite
 	uv run pytest
