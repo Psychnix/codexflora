@@ -45,12 +45,13 @@ class NameResolutionRequest(BaseModel):
     source_hint: str | None = None  # the source's own record id for this plant
     source_id: str | None = None  # which source ``source_hint`` belongs to
     authority_hint: str | None = None
-    rank_hint: str | None = None
+    rank_hint: str | None = None  # no effect yet: no name in the backbone has two ranks
 
 
 class NameMatch(BaseModel):
     taxon_id: str
     scientific_name: str
+    taxonomic_status: Literal["accepted", "unchecked"]  # of the taxon; unchecked: not verified by WFO
     match_type: Literal["exact", "fuzzy", "synonym", "deprecated"]
     confidence: float = Field(ge=0.0, le=1.0)
 
@@ -194,19 +195,21 @@ class NameResolutionService:
         )
         confidence = 1.0 if accepted else UNCHECKED_CONFIDENCE
         groups = [[
-            (NameMatch(taxon_id=t, scientific_name=n, match_type="exact", confidence=confidence), a)
+            (NameMatch(taxon_id=t, scientific_name=n, taxonomic_status=status, match_type="exact",
+                       confidence=confidence), a)
             for t, n, a in rows
         ]]
         if accepted:
             rows = session.execute(
-                select(Taxon.taxon_id, Taxon.scientific_name, TaxonSynonym.authority)
+                select(Taxon.taxon_id, Taxon.scientific_name, Taxon.taxonomic_status, TaxonSynonym.authority)
                 .join(TaxonSynonym, TaxonSynonym.taxon_id == Taxon.taxon_id)
                 .where(func.lower(TaxonSynonym.scientific_name).in_(lowered))
                 .order_by(Taxon.taxon_id)
             )
             groups.append([
-                (NameMatch(taxon_id=t, scientific_name=n, match_type="synonym", confidence=0.95), a)
-                for t, n, a in rows
+                (NameMatch(taxon_id=t, scientific_name=n, taxonomic_status=s, match_type="synonym",
+                           confidence=0.95), a)
+                for t, n, s, a in rows
             ])
         return groups
 
@@ -240,8 +243,8 @@ class NameResolutionService:
                 precedence = 1 if is_synonym else 0 if status == "accepted" else 2
                 confidence = (1 - distance / max(len(name), len(plain))) * (1.0, 0.98, UNCHECKED_CONFIDENCE)[precedence]
                 found.append(_Candidate(
-                    NameMatch(taxon_id=taxon_id, scientific_name=accepted_name, match_type="fuzzy",
-                              confidence=round(max(confidence, 0.0), 3)),
+                    NameMatch(taxon_id=taxon_id, scientific_name=accepted_name, taxonomic_status=status,
+                              match_type="fuzzy", confidence=round(max(confidence, 0.0), 3)),
                     distance, precedence, matched_name, stored_authority,
                 ))
         found.sort(key=lambda c: (c.distance, c.precedence, c.match.taxon_id))
@@ -255,11 +258,14 @@ class NameResolutionService:
         if not (request.source_id and request.source_hint):
             return []
         rows = session.execute(
-            select(Taxon.taxon_id, Taxon.scientific_name)
+            select(Taxon.taxon_id, Taxon.scientific_name, Taxon.taxonomic_status)
             .join(SourceRecord, SourceRecord.taxon_id == Taxon.taxon_id)
             .where(SourceRecord.source_id == request.source_id,
                    SourceRecord.source_record_native_id == request.source_hint)
             .distinct()
             .order_by(Taxon.taxon_id)
         )
-        return [NameMatch(taxon_id=t, scientific_name=n, match_type="exact", confidence=0.9) for t, n in rows]
+        return [
+            NameMatch(taxon_id=t, scientific_name=n, taxonomic_status=s, match_type="exact", confidence=0.9)
+            for t, n, s in rows
+        ]

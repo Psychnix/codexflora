@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from plant_dataset.api.errors import ApiError
 from plant_dataset.api.main import app
-from plant_dataset.db.models import DatasetRelease
+from plant_dataset.db.models import DatasetRelease, Taxon
 from plant_dataset.db.session import dispose_engines, get_session
 from plant_dataset.logging_config import JsonFormatter, PrettyFormatter, configure_logging
 
@@ -115,6 +115,57 @@ def test_every_request_is_logged(client, caplog):
 def test_callers_request_id_is_kept_only_if_harmless(client):
     assert client.get("/v1/health", headers={"X-Request-ID": "run-42"}).headers["x-request-id"] == "run-42"
     assert client.get("/v1/health", headers={"X-Request-ID": "a b"}).headers["x-request-id"] != "a b"
+
+
+@pytest.fixture
+def lavender(client):
+    with get_session() as session:
+        session.add(Taxon(taxon_id="t-lavender", scientific_name="Lavandula angustifolia",
+                          scientific_name_authority="Mill.", family="Lamiaceae", genus="Lavandula",
+                          rank="species", schema_version="1.0.0"))
+
+
+def test_lookup_returns_the_shape_of_the_spec(client, lavender):
+    response = client.post("/v1/lookup", json={"query": " Lavandula angustifolia ", "authority_hint": "Mill."})
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "matched",
+        "matches": [{"taxon_id": "t-lavender", "scientific_name": "Lavandula angustifolia",
+                     "taxonomic_status": "accepted", "match_type": "exact", "confidence": 1.0}],
+        "notes": None,
+    }
+
+
+def test_lookup_of_an_unknown_name_is_not_an_error(client):
+    response = client.post("/v1/lookup", json={"query": "Ignota planta"})
+    assert (response.status_code, response.json()["status"], response.json()["matches"]) == (200, "unmatched", [])
+
+
+@pytest.mark.parametrize("body, field", [
+    ({}, "body.query"),
+    ({"query": "   "}, "body.query"),
+    ({"query": "a" * 301}, "body.query"),
+    ({"query": "Rosa '\x00'"}, "body.query"),
+    ({"query": "Rosa", "authority_hint": "L" * 201}, "body.authority_hint"),
+    ({"query": "Rosa", "authorityhint": "L."}, "body.authorityhint"),
+])
+def test_lookup_rejects_invalid_requests(client, body, field):
+    response = client.post("/v1/lookup", json=body)
+    assert _error(response) == (422, "invalid_request")
+    assert response.json()["error"]["detail"][0]["field"] == field
+
+
+@pytest.mark.parametrize("content, logged", [
+    (b'{"query": "Ignota planta"}', {"query": "Ignota planta"}),
+    (b'{"query": "Rosa \\ud800"}', {"query": "Rosa \ud800"}),  # rejected, but still logged
+    (b"not json \xff", "not json \ufffd"),
+    (b"x" * 5000, "x" * 2000 + "…"),
+])
+def test_request_body_is_logged(client, caplog, content, logged):
+    with caplog.at_level(logging.INFO):
+        client.post("/v1/lookup", content=content, headers={"Content-Type": "application/json"})
+    [record] = [r for r in caplog.records if r.message == "request"]
+    assert record.body == logged
 
 
 def _record(**extra):
