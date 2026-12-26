@@ -8,13 +8,14 @@ from sqlalchemy.orm import Session, aliased
 from plant_dataset.adapters.registry import SOURCES
 from plant_dataset.adapters.wfo import WfoAdapter
 from plant_dataset.api.errors import ApiError
+from plant_dataset.api.fields import TAXON_ID_PATTERN
 from plant_dataset.db import models
 from plant_dataset.db.releases import newest_release
 from plant_dataset.db.session import get_session
 from plant_dataset.schema.taxon import Override, SourceRef, Synonym, Taxon
 
 router = APIRouter()
-TaxonId = Annotated[str, Path(pattern=r"^[A-Za-z0-9._-]+$", max_length=100)]
+TaxonId = Annotated[str, Path(pattern=TAXON_ID_PATTERN, max_length=100)]
 
 
 @router.get("/v1/taxa/{taxon_id}")
