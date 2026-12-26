@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from plant_dataset import SCHEMA_VERSION
 from plant_dataset.adapters.base import NormalizedRecord, ParsedRecord, RawRecord, SourceAdapter
 from plant_dataset.resolution.service import NameResolutionRequest
 
@@ -75,7 +76,7 @@ class WfoAdapter(SourceAdapter):
     SOURCE_NAME = "World Flora Online"
     SOURCE_URL = "https://www.worldfloraonline.org"
     SOURCE_LICENSE = "CC0-1.0"  # as published on Zenodo
-    SCHEMA_VERSION_TARGETED = "1.0.0"
+    SCHEMA_VERSION_TARGETED = SCHEMA_VERSION
     REFRESH_CADENCE = "quarterly"  # how often to check; WFO publishes in June and December
 
     def __init__(self, archive: Path, release: WfoRelease = RELEASE):
