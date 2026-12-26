@@ -23,13 +23,23 @@ class SourceAdapter(ABC):
     SCHEMA_VERSION_TARGETED: ClassVar[str]
     REFRESH_CADENCE: ClassVar[str]  # "weekly" | "monthly" | "quarterly"
 
+    source_version: str | None = None  # release or snapshot being read, if the source has one
+    rate_limited: bool = False  # set by ``fetch`` when the source slowed it down; ends up in the report
+
     @abstractmethod
     def fetch(self, since: datetime | None = None) -> Iterator[RawRecord]:
-        """Yield the source's records; with ``since``, only those changed after that time."""
+        """Yield the source's records; with ``since``, only those changed after that time.
+
+        Retries and waiting for rate limits belong here. An exception ends the whole run.
+        """
 
     @abstractmethod
     def parse(self, raw: RawRecord) -> ParsedRecord:
         """Convert one raw record into a cleaned dict."""
+
+    @abstractmethod
+    def native_id(self, parsed: ParsedRecord) -> str:
+        """The source's own, stable id of this record; tells a changed record from a new one."""
 
     @abstractmethod
     def name_for_resolution(self, parsed: ParsedRecord) -> NameResolutionRequest:

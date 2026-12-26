@@ -1,6 +1,7 @@
 """Dataset tables. DS0.4: ``taxa``, ``source_records``. DS0.5: ``normalized_fields``,
 ``manual_overrides``, ``provenance_field_log``. DS0.6: ``curators``, ``pending_resolution``,
 ``dataset_releases``. DS0.8: ``taxon_synonyms``. DS0.10: ``taxa.taxonomic_status``.
+DS0.11: ``ingestion_runs``.
 
 Column meanings follow Plant Dataset Subprogram §3 (the unified schema) and §5.2 (table structure).
 Most plant attributes from §3.1 are not columns: they live inside ``taxa.recommended_record`` (JSONB).
@@ -15,11 +16,13 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Float,
     ForeignKey,
     Identity,
     Index,
     Integer,
     Text,
+    UniqueConstraint,
     func,
     text,
 )
@@ -34,6 +37,9 @@ TAXON_RANKS = ("species", "subspecies", "variety", "form", "cultivar", "hybrid")
 TAXONOMIC_STATUSES = ("accepted", "unchecked")
 # §4.5 / Curator Workflows §4.1: how a curator can resolve an unmatched name.
 PENDING_DECISIONS = ("match", "create_new", "skip")
+# How a source record found its taxon (§4.3); "curator" means a decision from the pending queue.
+MATCH_TYPES = ("exact", "fuzzy", "synonym", "deprecated", "curator")
+RUN_STATUSES = ("running", "succeeded", "completed_with_errors", "failed")
 # §5.2: confidence of a value.
 CONFIDENCE_LEVELS = ("high", "medium", "low")
 _CONFIDENCE_CHECK = "confidence IN (" + ", ".join(f"'{c}'" for c in CONFIDENCE_LEVELS) + ")"
@@ -97,7 +103,12 @@ class Taxon(Base):
 
 
 class SourceRecord(Base):
-    """One raw record from one source. Never overwritten by ingestion, only added to (§5.4)."""
+    """One raw record from one source. Never overwritten by ingestion, only added to (§5.4).
+
+    When a source changes a record, a new row is added: the newest row per ``(source_id,
+    source_record_native_id)`` is the current one. ``match_*`` is empty for the WFO backbone, which
+    is loaded without name resolution.
+    """
 
     __tablename__ = "source_records"
 
@@ -110,8 +121,16 @@ class SourceRecord(Base):
     normalized_record: Mapped[dict | None] = mapped_column(JSONB)
     ingested_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=func.now())
     source_record_native_id: Mapped[str] = mapped_column(Text)
+    match_type: Mapped[str | None] = mapped_column(Text)
+    match_confidence: Mapped[float | None] = mapped_column(Float)
 
     __table_args__ = (
+        CheckConstraint(
+            "match_type IN (" + ", ".join(f"'{t}'" for t in MATCH_TYPES) + ")", name="match_type_allowed"
+        ),
+        CheckConstraint("match_confidence BETWEEN 0 AND 1", name="match_confidence_range"),
+        # Added in DS0.11: finding the current version of a source's record.
+        Index("ix_source_records_source_id_native_id", "source_id", "source_record_native_id"),
         Index("ix_source_records_source_id", "source_id"),
         # Not in spec §5.3 originally; added in DS0.4 (user-approved): every per-taxon read of
         # source records (recommended-value computation, provenance) needs it, and PostgreSQL
@@ -221,7 +240,10 @@ class PendingResolution(Base):
     Unreviewed rows do not surface in queries. ``resolved_taxon_id``, ``reviewed_by``,
     ``reviewed_at`` and ``rationale`` are additions to §5.2, made in DS0.6: without them the
     database would not know which taxon a decision points at or who made it (and decision D7 backs
-    these decisions up). ``(source_id, raw_name)`` is deliberately not unique yet: DS0.11 decides.
+    these decisions up).
+
+    One row per source and name (DS0.11), so a curator decides each name once. The payload holds every
+    record waiting under it: ``{"records": {<native id>: <raw record>}, "candidates": [...]}``.
     """
 
     __tablename__ = "pending_resolution"
@@ -229,7 +251,6 @@ class PendingResolution(Base):
     pending_id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     source_id: Mapped[str] = mapped_column(Text)
     raw_name: Mapped[str] = mapped_column(Text)
-    # The raw source record; for ambiguous names also the candidate matches.
     source_record_payload: Mapped[dict] = mapped_column(JSONB)
     added_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=func.now())
     reviewed: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
@@ -254,9 +275,30 @@ class PendingResolution(Base):
             "= (resolved_taxon_id IS NOT NULL)",
             name="taxon_matches_decision",
         ),
-        # Not in spec §5.3; added in DS0.6: "is this name already queued?" and matching backed-up
-        # decisions to re-imported items after a rebuild (decision D7).
-        Index("ix_pending_resolution_source_id_raw_name", "source_id", "raw_name"),
+        # Also matches backed-up decisions to re-imported items after a rebuild (decision D7).
+        UniqueConstraint("source_id", "raw_name"),
+    )
+
+
+class IngestionRun(Base):
+    """One run of a source through the ingestion runner, with its report (§6.3). Added in DS0.11."""
+
+    __tablename__ = "ingestion_runs"
+
+    run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    source_id: Mapped[str] = mapped_column(Text)
+    source_version: Mapped[str | None] = mapped_column(Text)  # e.g. a release name, if the source has one
+    status: Mapped[str] = mapped_column(Text)
+    started_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
+    ended_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    record_limit: Mapped[int | None] = mapped_column(Integer)  # set on trial runs
+    report: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN (" + ", ".join(f"'{s}'" for s in RUN_STATUSES) + ")", name="status_allowed"
+        ),
+        Index("ix_ingestion_runs_source_id_started_at", "source_id", "started_at"),
     )
 
 
