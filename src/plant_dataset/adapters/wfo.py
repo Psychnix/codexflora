@@ -84,6 +84,10 @@ class WfoAdapter(SourceAdapter):
         self.release = release
         self.source_version = release.version
 
+    @classmethod
+    def record_url(cls, native_id: str) -> str:
+        return f"{cls.SOURCE_URL}/taxon/{native_id}"
+
     def fetch(self, since: datetime | None = None) -> Iterator[RawRecord]:
         """Yield every row of the archive, without its empty columns, in file order.
 

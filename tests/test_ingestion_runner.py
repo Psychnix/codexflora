@@ -31,6 +31,10 @@ class FakeAdapter(SourceAdapter):
         self.fail_after = fail_after
         self.since = "never called"
 
+    @classmethod
+    def record_url(cls, native_id):
+        return f"{cls.SOURCE_URL}/{native_id}"
+
     def fetch(self, since=None):
         self.since = since
         for i, record in enumerate(self.records):
