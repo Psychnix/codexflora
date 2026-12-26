@@ -3,13 +3,14 @@ from typing import Annotated
 
 from fastapi import APIRouter, Path
 from sqlalchemy import select
-from sqlalchemy.orm import Session, aliased
+from sqlalchemy.orm import Session
 
 from plant_dataset.adapters.registry import SOURCES
 from plant_dataset.adapters.wfo import WfoAdapter
 from plant_dataset.api.errors import ApiError
 from plant_dataset.api.fields import TAXON_ID_PATTERN
 from plant_dataset.db import models
+from plant_dataset.db.records import current_records
 from plant_dataset.db.releases import newest_release
 from plant_dataset.db.session import get_session
 from plant_dataset.schema.taxon import Override, SourceRef, Synonym, Taxon
@@ -37,8 +38,8 @@ def _not_found(session: Session, taxon_id: str) -> ApiError:
 
 
 def build_taxon(session: Session, row: models.Taxon) -> Taxon:
-    records = _current_records(session, row.taxon_id)
-    # WFO's parts of the name, until the recommended values (DS0.16) include them.
+    records = current_records(session, row.taxon_id)
+    # The parts of the name have no columns of their own; WFO's record has them.
     wfo = next((r.normalized_record or {} for r in records if r.source_id == WfoAdapter.SOURCE_ID), {})
     epithets = {key: wfo.get(key) for key in ("species_epithet", "infraspecific_epithet")}
     fields = {
@@ -65,22 +66,6 @@ def build_taxon(session: Session, row: models.Taxon) -> Taxon:
     }
     # Raises if a stored value does not fit the schema: a failure in the log beats a wrong answer.
     return Taxon.model_validate(fields)
-
-
-def _current_records(session: Session, taxon_id: str) -> list[models.SourceRecord]:
-    """The taxon's source records, without versions the source has since changed or a curator moved."""
-    record, newer = models.SourceRecord, aliased(models.SourceRecord)
-    superseded = (
-        select(newer.source_record_id)
-        .where(newer.source_id == record.source_id,
-               newer.source_record_native_id == record.source_record_native_id,
-               newer.ingested_at > record.ingested_at)
-        .exists()
-    )
-    return list(session.scalars(
-        select(record).where(record.taxon_id == taxon_id, ~superseded)
-        .order_by(record.source_id, record.source_record_native_id)
-    ))
 
 
 def _source_ref(record: models.SourceRecord) -> SourceRef:

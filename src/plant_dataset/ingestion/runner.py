@@ -31,6 +31,7 @@ from plant_dataset.db.models import IngestionRun, PendingResolution, ProvenanceF
 from plant_dataset.db.session import get_engine, get_session
 from plant_dataset.ingestion.report import IngestionRunReport, ProvenanceMetadata
 from plant_dataset.resolution.service import NameResolutionRequest, NameResolutionService
+from plant_dataset.schema.taxon import check_fields
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +212,7 @@ class IngestionRunner:
         self._drop_from_queue(session, native_id)
 
         normalized = {k: v for k, v in self.adapter.normalize(parsed, taxon_id).items() if v is not None}
+        check_fields(normalized)
         provenance = ProvenanceMetadata(
             source_id=self.source_id, native_id=native_id, match_type=match_type, match_confidence=confidence,
             field_confidences={

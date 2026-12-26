@@ -5,10 +5,12 @@
 
 Vocabularies the spec leaves open (they end in "…" there) are plain strings.
 """
+import json
 from datetime import datetime
+from functools import cache
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel, ConfigDict, StrictBool, TypeAdapter, ValidationError
 
 Confidence = Literal["high", "medium", "low"]
 Season = Literal[
@@ -142,3 +144,24 @@ class Taxon(_Strict):
     last_updated_iso: datetime
     schema_version: str
     dataset_version: str | None  # null until the first release
+
+
+# Filled in by the dataset itself, never by a source.
+_NOT_FROM_SOURCES = {"synonyms", "sources", "confidence_per_field", "manual_overrides", "last_updated_iso",
+                     "schema_version", "dataset_version"}
+
+
+@cache
+def _field_type(name: str) -> TypeAdapter:
+    return TypeAdapter(Taxon.model_fields[name].annotation)
+
+
+def check_fields(values: dict[str, Any]) -> None:
+    """Raise ValueError if a field is unknown or its value does not fit. Nothing is converted: "5" is no number."""
+    for name, value in values.items():
+        if name not in Taxon.model_fields or name in _NOT_FROM_SOURCES:
+            raise ValueError(f"{name!r} is not a field a source can provide")
+        try:
+            _field_type(name).validate_json(json.dumps(value, allow_nan=False), strict=True)
+        except ValidationError as exc:
+            raise ValueError(f"{name}: {value!r} does not fit the schema ({exc.errors()[0]['msg']})") from None

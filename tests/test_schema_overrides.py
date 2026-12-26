@@ -58,15 +58,26 @@ def test_normalized_field_is_unique_per_taxon_and_field(session):
         session.commit()
 
 
-def test_normalized_field_filter_index_is_usable(session):
-    session.add(_normalized(field_name="water", field_value="low"))
-    session.commit()
+@pytest.mark.parametrize("condition, index", [
+    ("field_name = 'cold_hardiness_c' AND jsonb_typeof(field_value) = 'number' AND field_value <= '-10'",
+     "ix_normalized_fields_number"),
+    ("field_value @> '\"low\"'", "ix_normalized_fields_value"),
+    ("field_value @> '[\"full\"]'", "ix_normalized_fields_value"),
+])
+def test_normalized_field_filter_indexes_are_usable(session, condition, index):
     session.execute(text("SET enable_seqscan = off"))
+    session.execute(text("SET enable_indexscan = on"))
     plan = "\n".join(session.execute(text(
-        "EXPLAIN SELECT taxon_id FROM normalized_fields "
-        "WHERE field_name = 'water' AND field_value = '\"low\"'::jsonb"
-    )).scalars())
-    assert "ix_normalized_fields_field_name_field_value" in plan
+        f"EXPLAIN SELECT taxon_id FROM normalized_fields WHERE {condition}")).scalars())
+    assert index in plan
+
+
+def test_long_lists_can_be_stored(session):
+    """A btree over all values refused these."""
+    value = [f"wfo-{i * 7919 % 10**10:010d}" for i in range(1000)]
+    session.add(_normalized(field_name="companion_plants", field_value=value))
+    session.commit()
+    assert session.query(NormalizedField).one().field_value == value
 
 
 # ── manual_overrides ──────────────────────────────────────────────────────────
@@ -139,7 +150,8 @@ def test_new_table_indexes_exist(migrated_engine):
     with migrated_engine.connect() as conn:
         names = set(conn.execute(text("SELECT indexname FROM pg_indexes")).scalars())
     assert {
-        "ix_normalized_fields_field_name_field_value",
+        "ix_normalized_fields_number",
+        "ix_normalized_fields_value",
         "ix_manual_overrides_taxon_id_field",
         "ix_provenance_field_log_taxon_id_field",
     } <= names
