@@ -155,10 +155,13 @@ class NormalizedField(Base):
 
     __table_args__ = (
         CheckConstraint(_CONFIDENCE_CHECK, name="confidence_allowed"),
-        # §5.3: trait-based filtering, the Candidate-Taxa Filter's workhorse. Its leading column
-        # also serves §5.2's "field_name indexed". A btree entry has a size limit and cannot answer
-        # "contains" for multi-valued fields: revisit at DS1.6a if the filter needs it.
-        Index("ix_normalized_fields_field_name_field_value", "field_name", "field_value"),
+        # §5.3: trait-based filtering, the Candidate-Taxa Filter's workhorse. Two indexes since DS0.16a:
+        # one for comparing numbers, one for "contains" (@>) on texts, booleans and lists. A single
+        # btree over all values refused lists of more than about 2.7 kB.
+        Index("ix_normalized_fields_number", "field_name", "field_value",
+              postgresql_where=text("jsonb_typeof(field_value) = 'number'")),
+        Index("ix_normalized_fields_value", "field_value", postgresql_using="gin",
+              postgresql_ops={"field_value": "jsonb_path_ops"}),
     )
 
 

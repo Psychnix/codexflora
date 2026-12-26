@@ -43,7 +43,8 @@ class FakeAdapter(SourceAdapter):
             yield record
 
     def parse(self, raw):
-        return {"id": raw["id"], "name": raw["name"], "author": raw.get("author"), "height": raw.get("height")}
+        return {"id": raw["id"], "name": raw["name"], "author": raw.get("author"), "height": raw.get("height"),
+                "extra": raw.get("extra", {})}
 
     def native_id(self, parsed):
         return parsed["id"]
@@ -54,10 +55,11 @@ class FakeAdapter(SourceAdapter):
 
     def normalize(self, parsed, taxon_id):
         height = None if parsed["height"] is None else float(parsed["height"])
-        return {"taxon_id": taxon_id, "height_m": height, "genus": parsed["name"].split()[0]}
+        return {"taxon_id": taxon_id, "mature_height_m": height, "genus": parsed["name"].split()[0],
+                **parsed["extra"]}
 
     def field_confidence(self, field, value):
-        return "medium" if field == "height_m" else "low"
+        return "medium" if field == "mature_height_m" else "low"
 
 
 LAVENDER = {"id": "1", "name": "Lavandula angustifolia", "height": "0.6"}
@@ -122,10 +124,10 @@ def test_stored_record_carries_its_provenance(database):
     _run(ROSEMARY)
     [record] = _all(select(SourceRecord))
     assert record.raw_record == ROSEMARY
-    assert record.normalized_record == {"taxon_id": "t-rosemary", "height_m": 1.5, "genus": "Rosmarinus"}
+    assert record.normalized_record == {"taxon_id": "t-rosemary", "mature_height_m": 1.5, "genus": "Rosmarinus"}
     assert (record.match_type, record.match_confidence) == ("synonym", 0.95)
     log = {(p.field, p.value, p.confidence, p.source_id) for p in _all(select(ProvenanceFieldLog))}
-    assert log == {("height_m", 1.5, "medium", "fake"), ("genus", "Rosmarinus", "low", "fake")}
+    assert log == {("mature_height_m", 1.5, "medium", "fake"), ("genus", "Rosmarinus", "low", "fake")}
 
 
 def test_unclear_names_wait_with_record_and_candidates(database):
@@ -154,7 +156,7 @@ def test_second_run_stores_nothing_new(database):
 def test_changed_record_is_added_and_the_old_one_kept(database):
     _run(LAVENDER)
     assert _run({**LAVENDER, "height": "0.7"}).records_ingested == 1
-    heights = [r.normalized_record["height_m"] for r in _all(select(SourceRecord).order_by(SourceRecord.ingested_at))]
+    heights = [r.normalized_record["mature_height_m"] for r in _all(select(SourceRecord).order_by(SourceRecord.ingested_at))]
     assert heights == [0.6, 0.7]
 
 
@@ -263,6 +265,8 @@ def test_next_run_asks_only_for_changes(database):
     (LAVENDER, "DuplicateNativeId"),
     ({**LAVENDER, "id": "9", "note": "nul \x00 byte"}, "DataError"),
     ({**LAVENDER, "id": "9", "note": {1, 2}}, "TypeError"),
+    ({**LAVENDER, "id": "9", "extra": {"toxic": "yes"}}, "ValueError"),  # does not fit the schema
+    ({**LAVENDER, "id": "9", "extra": {"heigth": 1}}, "ValueError"),
 ])
 def test_bad_record_does_not_harm_its_batch(database, bad, kind):
     report = _run(LAVENDER, bad, ROSEMARY)
