@@ -214,3 +214,13 @@ def test_unchecked_name_matches_only_if_nothing_better_does(service):
     assert _ids(_resolve(service, "Lavandula angustifolia")) == ["t-lavender"]
     assert _ids(_resolve(service, "Lavandula angustifola")) == ["t-lavender"]
     assert _ids(_resolve(service, "Lavandula angustifolia Willd.")) == ["t-unchecked"]
+
+
+def test_every_kind_of_match_carries_the_status(service):
+    _add(_taxon("t-nepeta", "Nepeta faassenii", status="unchecked"))
+    for query, status in [("Lavandula angustifolia", "accepted"), ("Rosmarinus officinalis", "accepted"),
+                          ("Lavandula angustifola", "accepted"), ("Nepeta faassenii", "unchecked"),
+                          ("Nepeta faasseni", "unchecked")]:
+        assert _resolve(service, query).matches[0].taxonomic_status == status
+    by_id = _resolve(service, "Ignota planta", source_id="usda", source_hint="LAAN2")
+    assert by_id.matches[0].taxonomic_status == "accepted"
