@@ -129,11 +129,13 @@ def test_queue_references_must_exist(session, fields, constraint):
         session.commit()
 
 
-def test_same_name_may_be_queued_twice_for_now(session):
-    """(source_id, raw_name) is indexed, not unique: DS0.11 decides (see the model docstring)."""
-    session.add_all([_pending(), _pending(source_record_payload={"Symbol": "LAIN4"})])
+def test_a_name_is_queued_once_per_source(session):
+    """Decided in DS0.11: a curator decides each name once; all its records wait under one item."""
+    session.add_all([_pending(), _pending(source_id="wikidata")])
     session.commit()
-    assert session.query(PendingResolution).count() == 2
+    session.add(_pending(source_record_payload={"Symbol": "LAIN4"}))
+    with pytest.raises(IntegrityError, match="uq_pending_resolution_source_id"):
+        session.commit()
 
 
 def test_queue_lookup_by_source_and_name_uses_the_index(session):
@@ -144,7 +146,7 @@ def test_queue_lookup_by_source_and_name_uses_the_index(session):
         "EXPLAIN SELECT pending_id FROM pending_resolution "
         "WHERE source_id = 'usda' AND raw_name = 'x'"
     )).scalars())
-    assert "ix_pending_resolution_source_id_raw_name" in plan
+    assert "uq_pending_resolution_source_id" in plan
 
 
 # ── dataset_releases ──────────────────────────────────────────────────────────

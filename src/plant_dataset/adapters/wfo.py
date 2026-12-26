@@ -81,6 +81,7 @@ class WfoAdapter(SourceAdapter):
     def __init__(self, archive: Path, release: WfoRelease = RELEASE):
         self.archive = archive
         self.release = release
+        self.source_version = release.version
 
     def fetch(self, since: datetime | None = None) -> Iterator[RawRecord]:
         """Yield every row of the archive, without its empty columns, in file order.
@@ -112,6 +113,9 @@ class WfoAdapter(SourceAdapter):
             "species_epithet": field("specificEpithet"),
             "infraspecific_epithet": field("infraspecificEpithet"),
         }
+
+    def native_id(self, parsed: ParsedRecord) -> str:
+        return parsed["wfo_id"]
 
     def name_for_resolution(self, parsed: ParsedRecord) -> NameResolutionRequest:
         """For completeness of the contract: the backbone itself is loaded without resolution."""
