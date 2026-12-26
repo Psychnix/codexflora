@@ -17,11 +17,12 @@ import typer
 import uvicorn
 from fastapi import FastAPI, Request
 from pydantic import AfterValidator, BaseModel, ConfigDict, StringConstraints
-from sqlalchemy import select, text
+from sqlalchemy import text
 
 from plant_dataset import SCHEMA_VERSION
 from plant_dataset.api.errors import add_error_handlers, internal_error
-from plant_dataset.db.models import DatasetRelease
+from plant_dataset.api.taxa import router as taxa_router
+from plant_dataset.db.releases import newest_release
 from plant_dataset.db.session import get_session
 from plant_dataset.logging_config import configure_logging
 from plant_dataset.resolution.service import (
@@ -37,6 +38,7 @@ _LOGGED_BODY_LENGTH = 2000  # characters
 logger = logging.getLogger("plant_dataset.api")  # not __name__: it is "__main__" when run directly
 app = FastAPI(title="codexflora", summary="Curated plant dataset: internal query API")
 add_error_handlers(app)
+app.include_router(taxa_router)
 
 
 def _body_for_log(body: bytes) -> Any:
@@ -96,9 +98,7 @@ def health() -> Health:
 @app.get("/v1/version")
 def version() -> Version:
     with get_session() as session:
-        newest = session.scalar(
-            select(DatasetRelease.version).order_by(DatasetRelease.released_at.desc()).limit(1)
-        )
+        newest = newest_release(session)
     return Version(dataset_version=newest, schema_version=SCHEMA_VERSION)
 
 

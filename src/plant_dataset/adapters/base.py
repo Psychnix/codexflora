@@ -26,6 +26,11 @@ class SourceAdapter(ABC):
     source_version: str | None = None  # release or snapshot being read, if the source has one
     rate_limited: bool = False  # set by ``fetch`` when the source slowed it down; ends up in the report
 
+    @classmethod
+    @abstractmethod
+    def record_url(cls, native_id: str) -> str:
+        """The page of one record at the source, for attribution."""
+
     @abstractmethod
     def fetch(self, since: datetime | None = None) -> Iterator[RawRecord]:
         """Yield the source's records; with ``since``, only those changed after that time.
