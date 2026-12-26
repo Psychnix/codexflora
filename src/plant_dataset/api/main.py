@@ -9,7 +9,6 @@ import json
 import logging
 import re
 import time
-import unicodedata
 import uuid
 from typing import Annotated, Any, Literal
 
@@ -21,6 +20,8 @@ from sqlalchemy import text
 
 from plant_dataset import SCHEMA_VERSION
 from plant_dataset.api.errors import add_error_handlers, internal_error
+from plant_dataset.api.fields import Hint, printable
+from plant_dataset.api.filter import router as filter_router
 from plant_dataset.api.taxa import router as taxa_router
 from plant_dataset.db.releases import newest_release
 from plant_dataset.db.session import get_session
@@ -39,6 +40,7 @@ logger = logging.getLogger("plant_dataset.api")  # not __name__: it is "__main__
 app = FastAPI(title="codexflora", summary="Curated plant dataset: internal query API")
 add_error_handlers(app)
 app.include_router(taxa_router)
+app.include_router(filter_router)
 
 
 def _body_for_log(body: bytes) -> Any:
@@ -102,27 +104,17 @@ def version() -> Version:
     return Version(dataset_version=newest, schema_version=SCHEMA_VERSION)
 
 
-def _printable(value: str) -> str:
-    """PostgreSQL cannot compare NUL characters or lone surrogates; no name has any of these."""
-    if any(unicodedata.category(char) in ("Cc", "Cs") for char in value):
-        raise ValueError("must not contain control characters")
-    return value
-
-
-_Hint = Annotated[str, StringConstraints(max_length=200), AfterValidator(_printable)]
-
-
 class LookupRequest(NameResolutionRequest):
     """Limits are generous: the longest name in the backbone has 76 characters, the longest author 134."""
 
     model_config = ConfigDict(extra="forbid")  # a misspelled hint must not be ignored silently
 
     query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300),
-                     AfterValidator(_printable)]
-    source_hint: _Hint | None = None
-    source_id: _Hint | None = None
-    authority_hint: _Hint | None = None
-    rank_hint: _Hint | None = None
+                     AfterValidator(printable)]
+    source_hint: Hint | None = None
+    source_id: Hint | None = None
+    authority_hint: Hint | None = None
+    rank_hint: Hint | None = None
 
 
 @app.post("/v1/lookup")
