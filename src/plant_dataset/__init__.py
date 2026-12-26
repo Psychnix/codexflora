@@ -6,3 +6,6 @@ at DS0.1 — the subpackages are populated in later DS-0 tasks.
 """
 
 __version__ = "0.0.0"
+
+# Version of the unified schema (Plant Dataset Subprogram §3.3) this code reads and writes.
+SCHEMA_VERSION = "1.0.0"
