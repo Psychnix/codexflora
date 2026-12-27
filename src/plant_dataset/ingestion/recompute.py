@@ -1,23 +1,35 @@
-"""Computes the recommended values of a taxon from its sources and corrections (§8), DS0.16a.
+"""Computes the recommended values of a taxon from its sources and corrections (§8), DS0.16a/b.
+
+The ingestion runner and ``plant_dataset.curation.overrides`` call it whenever something changes, in the
+same transaction. After a change to the policies, bring every taxon with traits up to date:
+
+    python -m plant_dataset.ingestion.recompute       # or: make recompute
 
 The taxonomy (name, family, genus, rank, ...) is not part of this: it comes from WFO alone and stays in
 the columns of ``taxa``.
 """
 import logging
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import delete, func, select
+import typer
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
-from plant_dataset.db.models import ManualOverride, NormalizedField, ProvenanceFieldLog, Taxon
+from plant_dataset.db.models import ManualOverride, NormalizedField, ProvenanceFieldLog, SourceRecord, Taxon
+from plant_dataset.adapters.wfo import WfoAdapter
 from plant_dataset.db.records import current_records
-from plant_dataset.ingestion.policies import POLICIES, WITHOUT_POLICY, Claim, Decision, usda_zone
+from plant_dataset.db.session import get_session
+from plant_dataset.ingestion.policies import POLICIES, Claim, Decision, usda_zone
+from plant_dataset.logging_config import configure_logging
 from plant_dataset.schema.taxon import check_fields
 
 logger = logging.getLogger(__name__)
 
-TRAITS = (*POLICIES, *WITHOUT_POLICY)
+# Follows from style_aesthetics, but sources and corrections may set it for their tags.
+TAG_CONFIDENCE = "style_aesthetics_confidence"
+TRAITS = (*POLICIES, TAG_CONFIDENCE)
 
 
 @dataclass
@@ -33,7 +45,8 @@ def recompute_for_taxon(session: Session, taxon_id: str) -> RecomputeResult:
 
     Raises LookupError for an unknown taxon and ValueError for a correction that does not fit the schema.
     """
-    taxon = session.get(Taxon, taxon_id, with_for_update=True)  # one computation per taxon at a time
+    # One computation per taxon at a time. NO KEY: new source records may still refer to the taxon.
+    taxon = session.get(Taxon, taxon_id, with_for_update={"key_share": True})
     if taxon is None:
         raise LookupError(f"no taxon {taxon_id!r}")
     result = RecomputeResult(taxon_id)
@@ -41,10 +54,10 @@ def recompute_for_taxon(session: Session, taxon_id: str) -> RecomputeResult:
     overrides = _active_overrides(session, taxon_id)
 
     decisions: dict[str, Decision] = {}
-    for name in TRAITS:
+    for name in POLICIES:
         if name in overrides:
             decision = Decision(overrides[name], "high")
-        elif name in claims and name in POLICIES:
+        elif name in claims:
             decision = POLICIES[name](claims[name])
         else:
             continue
@@ -62,11 +75,23 @@ def recompute_for_taxon(session: Session, taxon_id: str) -> RecomputeResult:
         decisions["cold_hardiness_zone_usda"] = Decision(usda_zone(temperature.value), temperature.confidence)
         result.conflicts.pop("cold_hardiness_zone_usda", None)
 
+    _settle_tag_confidence(decisions, overrides)
+
     check_fields({name: decision.value for name, decision in decisions.items()})
-    result.changed = _write(session, taxon, decisions)
-    if result.conflicts:
-        logger.warning("sources contradict each other", extra={"taxon_id": taxon_id, "conflicts": result.conflicts})
+    result.changed = _write(session, taxon, decisions, result.conflicts)
     return result
+
+
+def _settle_tag_confidence(decisions: dict[str, Decision], overrides: dict[str, Any]) -> None:
+    """Fill style_aesthetics_confidence: one entry per tag, corrected ones first."""
+    tags = decisions.get("style_aesthetics")
+    if tags is None:
+        return
+    corrected = overrides.get(TAG_CONFIDENCE, {})
+    computed = tags.elements or {}
+    value = {tag: corrected.get(tag, computed.get(tag, "high")) for tag in tags.value}  # "high": a curator's tag
+    decisions["style_aesthetics"] = Decision(tags.value, tags.confidence)
+    decisions[TAG_CONFIDENCE] = Decision(value, tags.confidence)
 
 
 def _claims(session: Session, taxon_id: str) -> dict[str, list[Claim]]:
@@ -82,19 +107,20 @@ def _claims(session: Session, taxon_id: str) -> dict[str, list[Claim]]:
     }
     claims: dict[str, list[Claim]] = {}
     for record in current_records(session, taxon_id):
-        for name, value in (record.normalized_record or {}).items():
-            if name in TRAITS and value is not None:
+        values = record.normalized_record or {}
+        for name, value in values.items():
+            if name in POLICIES and value is not None:
                 sure = confidence.get((record.source_id, record.ingested_at, name), "low")
-                claims.setdefault(name, []).append(Claim(record.source_id, value, sure))
+                elements = values.get(TAG_CONFIDENCE) if name == "style_aesthetics" else None
+                claims.setdefault(name, []).append(Claim(record.source_id, value, sure, elements))
     return claims
 
 
 def _active_overrides(session: Session, taxon_id: str) -> dict[str, Any]:
-    """Corrections in force by field; the newest one if there should be several (DS1.4 prevents that)."""
+    """Corrections in force, by field (the database allows one per field)."""
     rows = session.scalars(
         select(ManualOverride)
         .where(ManualOverride.taxon_id == taxon_id, ManualOverride.superseded_at.is_(None))
-        .order_by(ManualOverride.timestamp)
     )
     overrides = {}
     for row in rows:
@@ -104,24 +130,64 @@ def _active_overrides(session: Session, taxon_id: str) -> dict[str, Any]:
     return overrides
 
 
-def _write(session: Session, taxon: Taxon, decisions: dict[str, Decision]) -> bool:
+def _write(session: Session, taxon: Taxon, decisions: dict[str, Decision], conflicts: dict) -> bool:
     """Store the decisions if they differ from what is there."""
     record = {name: decision.value for name, decision in decisions.items()}
-    confidence = {name: decision.confidence for name, decision in decisions.items()}
+    rows = {name: (d.value, d.confidence, d.elements or None) for name, d in decisions.items()}
     stored = {
-        name: (value, sure) for name, value, sure in session.execute(
-            select(NormalizedField.field_name, NormalizedField.field_value, NormalizedField.confidence)
+        name: (value, sure, elements) for name, value, sure, elements in session.execute(
+            select(NormalizedField.field_name, NormalizedField.field_value, NormalizedField.confidence,
+                   NormalizedField.element_confidence)
             .where(NormalizedField.taxon_id == taxon.taxon_id)
         )
     }
-    if taxon.recommended_record == record and stored == {n: (record[n], confidence[n]) for n in record}:
+    if (taxon.recommended_record, taxon.conflicts, stored) == (record, conflicts, rows):
         return False
     taxon.recommended_record = record
+    taxon.conflicts = conflicts
     taxon.last_updated = func.now()
     session.execute(delete(NormalizedField).where(NormalizedField.taxon_id == taxon.taxon_id))
     session.add_all(
-        NormalizedField(taxon_id=taxon.taxon_id, field_name=name, field_value=value, confidence=confidence[name])
-        for name, value in record.items()
+        NormalizedField(taxon_id=taxon.taxon_id, field_name=name, field_value=value, confidence=sure,
+                        element_confidence=elements)
+        for name, (value, sure, elements) in rows.items()
     )
     session.flush()
     return True
+
+
+def recompute_all(batch_size: int = 200) -> Counter:
+    """Recompute every taxon that has or had traits; counts taxa as changed, unchanged or failed."""
+    with get_session() as session:
+        taxon_ids = session.scalars(
+            select(Taxon.taxon_id).where(or_(
+                Taxon.taxon_id.in_(select(SourceRecord.taxon_id).where(SourceRecord.source_id != WfoAdapter.SOURCE_ID)),
+                Taxon.taxon_id.in_(select(ManualOverride.taxon_id)),
+                Taxon.taxon_id.in_(select(NormalizedField.taxon_id)),
+            )).order_by(Taxon.taxon_id)
+        ).all()
+    counts: Counter = Counter()
+    for start in range(0, len(taxon_ids), batch_size):
+        with get_session() as session:
+            for taxon_id in taxon_ids[start: start + batch_size]:
+                try:
+                    with session.begin_nested():
+                        changed = recompute_for_taxon(session, taxon_id).changed
+                    counts["changed" if changed else "unchanged"] += 1
+                except ValueError:
+                    counts["failed"] += 1
+                    logger.exception("recommended values not computed", extra={"taxon_id": taxon_id})
+    return counts
+
+
+def main() -> None:
+    """Recompute the recommended values of every taxon with traits (§8.4, after a policy change)."""
+    configure_logging()
+    counts = recompute_all()
+    typer.echo(", ".join(f"{counts[kind]} {kind}" for kind in ("changed", "unchanged", "failed")))
+    if counts["failed"]:
+        raise typer.Exit(1)
+
+
+if __name__ == "__main__":
+    typer.run(main)

@@ -24,6 +24,8 @@ class Claim:
     source_id: str
     value: Any
     confidence: Confidence
+    # How sure the source is of single list entries, if it says so (style_aesthetics_confidence).
+    elements: dict[str, Confidence] | None = None
 
 
 @dataclass(frozen=True)
@@ -31,6 +33,7 @@ class Decision:
     value: Any  # None: unknown
     confidence: Confidence | None
     conflict: bool = False
+    elements: dict[str, Confidence] | None = None  # confidence of each list entry, for unions
 
 
 Policy = Callable[[list[Claim]], Decision]  # called with at least one claim
@@ -96,8 +99,54 @@ def range_intersection(claims: list[Claim]) -> Decision:
 
 
 def union(claims: list[Claim]) -> Decision:
-    items = list(dict.fromkeys(item for c in claims for item in c.value))
-    return Decision(items, _best_confidence(claims))
+    """Every entry any source names. Each keeps its own confidence (§8.3); the list is as sure as its
+    least sure entry, so that a safe entry does not vouch for a doubtful one."""
+    items = dict.fromkeys(item for c in claims for item in c.value)
+    elements = {item: _best_confidence(c for c in claims if item in c.value) for item in items}
+    return _list_decision(list(items), elements, claims)
+
+
+def _list_decision(items: list, elements: dict[str, Confidence], claims: list[Claim]) -> Decision:
+    weakest = min(elements.values(), key=_CONFIDENCE_ORDER.index) if elements else _best_confidence(claims)
+    return Decision(items, weakest, elements=elements)
+
+
+def union_with_confidence(claims: list[Claim]) -> Decision:
+    """A union in which agreement counts: a tag named by two or more sources is one level surer."""
+    elements: dict[str, Confidence] = {}
+    for tag in dict.fromkeys(item for c in claims for item in c.value):
+        naming = [c for c in claims if tag in c.value]
+        level = max(_CONFIDENCE_ORDER.index((c.elements or {}).get(tag, c.confidence)) for c in naming)
+        if len({c.source_id for c in naming}) > 1:
+            level = min(level + 1, len(_CONFIDENCE_ORDER) - 1)
+        elements[tag] = _CONFIDENCE_ORDER[level]
+    return _list_decision(list(elements), elements, claims)
+
+
+def locale_grouped_union(claims: list[Claim]) -> Decision:
+    """All common names by language, each once whatever its capitals, the most widely used first.
+
+    Spelling and ``source`` come from the surest source that has the name.
+    """
+    found: dict[tuple[str, str], list[tuple[Claim, str]]] = {}
+    for claim in claims:
+        for entry in claim.value:
+            name = " ".join(entry["name"].split())
+            if name:
+                found.setdefault((entry["locale"], name.casefold()), []).append((claim, name))
+    if not found:
+        return UNKNOWN
+
+    def level(claim: Claim) -> int:
+        return _CONFIDENCE_ORDER.index(claim.confidence)
+
+    ranked = []
+    for (locale, key), uses in found.items():
+        best, name = max(uses, key=lambda use: level(use[0]))
+        ranked.append(((locale, -len({c.source_id for c, _ in uses}), -level(best), key),
+                       {"locale": locale, "name": name, "source": best.source_id}, best.confidence))
+    ranked.sort(key=lambda r: r[0])
+    return Decision([entry for _, entry, _ in ranked], min((c for *_, c in ranked), key=_CONFIDENCE_ORDER.index))
 
 
 def union_notes(claims: list[Claim]) -> Decision:
@@ -153,6 +202,7 @@ def usda_zone(celsius: float) -> str:
 
 
 POLICIES: dict[str, Policy] = {
+    "common_names": locale_grouped_union,
     "gbif_taxon_key": most_cited,
     "cold_hardiness_c": conservative_warmer,
     # Used only if no temperature is known; otherwise the zone follows from it (see recompute).
@@ -179,6 +229,7 @@ POLICIES: dict[str, Policy] = {
     "season_of_interest": union,
     "fragrance": most_cited,
     "fragrance_type": most_cited,
+    "style_aesthetics": union_with_confidence,
     "edible_parts": union,
     "edible_use": union,
     "medicinal_uses": union,
@@ -199,5 +250,3 @@ POLICIES: dict[str, Policy] = {
     "common_pests": union,
     "common_diseases": union,
 }
-# Traits whose policy follows in DS0.16b; until then only a curator's correction sets them.
-WITHOUT_POLICY = ("common_names", "style_aesthetics", "style_aesthetics_confidence")

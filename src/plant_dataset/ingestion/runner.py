@@ -9,6 +9,8 @@ resolver. Unchanged records are not stored again, so a run can be repeated safel
 One bad record is counted and reported, and the run goes on. If the source itself fails, the run ends
 as "failed", keeping the batches already stored. Only a complete run without errors moves the point
 the next incremental run starts from, so nothing gets lost.
+
+The recommended values (§8) of every taxon with new data are recomputed in the same transaction.
 """
 import json
 import logging
@@ -29,6 +31,7 @@ from plant_dataset.adapters.base import NormalizedRecord, RawRecord, SourceAdapt
 from plant_dataset.adapters.wfo import WfoAdapter
 from plant_dataset.db.models import IngestionRun, PendingResolution, ProvenanceFieldLog, SourceRecord
 from plant_dataset.db.session import get_engine, get_session
+from plant_dataset.ingestion.recompute import recompute_for_taxon
 from plant_dataset.ingestion.report import IngestionRunReport, ProvenanceMetadata
 from plant_dataset.resolution.service import NameResolutionRequest, NameResolutionService
 from plant_dataset.schema.taxon import check_fields
@@ -77,16 +80,13 @@ class IngestionRunner:
         self,
         adapter: SourceAdapter,
         resolver: NameResolutionService | None = None,
-        on_taxa_changed: Callable[[set[str]], None] | None = None,
         batch_size: int = BATCH_SIZE,
     ):
-        """``on_taxa_changed`` gets the taxa with new data after each commit (recomputation, DS0.16b)."""
         if adapter.SOURCE_ID == WfoAdapter.SOURCE_ID:
             raise ValueError("WFO is the backbone; load it with plant_dataset.ingestion.wfo_backbone")
         self.adapter = adapter
         self.source_id = adapter.SOURCE_ID
         self.resolver = resolver or NameResolutionService()
-        self.on_taxa_changed = on_taxa_changed
         self.batch_size = batch_size
 
     # --- the run ---
@@ -149,6 +149,7 @@ class IngestionRunner:
                 batch.counts["records_fetched"] += 1
                 outcome = self._guarded(session, batch, raw, lambda raw=raw: self._process(session, batch, raw))
                 batch.counts[outcome or "records_skipped_errors"] += 1
+            self._recompute(session, batch)
         self._committed(report, batch)
 
     def _guarded(self, session: Session, batch: _Batch, raw: Any, action: Callable[[], str]) -> str | None:
@@ -174,8 +175,22 @@ class IngestionRunner:
                 report.warnings.append(f"{kind}: {example}")
         for kind, count in batch.errors.items():
             report.errors_by_kind[kind] = report.errors_by_kind.get(kind, 0) + count
-        if batch.changed_taxa and self.on_taxa_changed:
-            self.on_taxa_changed(batch.changed_taxa)
+
+    def _recompute(self, session: Session, batch: _Batch) -> None:
+        """Bring the recommended values up to date; a failure is reported and does not undo the import."""
+        for taxon_id in sorted(batch.changed_taxa):  # a fixed order, so that two runs cannot deadlock
+            try:
+                with session.begin_nested():
+                    result = recompute_for_taxon(session, taxon_id)
+            except Exception as exc:
+                if isinstance(exc, DBAPIError) and exc.connection_invalidated:
+                    raise
+                kind = "recommended values not computed"
+                batch.errors[kind] += 1
+                batch.examples.append((kind, f"{taxon_id}: {type(exc).__name__}: {str(exc)[:200]}"))
+            else:
+                batch.counts["taxa_recomputed"] += 1
+                batch.counts["taxa_with_conflicts"] += bool(result.conflicts)
 
     # --- one record ---
 
@@ -219,17 +234,19 @@ class IngestionRunner:
                 k: self.adapter.field_confidence(k, v) for k, v in normalized.items() if k != "taxon_id"
             },
         )
-        if self._store(session, taxon_id, raw, _plain_json(normalized), provenance):
-            batch.changed_taxa.add(taxon_id)
-            return "records_ingested"
-        return "records_unchanged"
+        current = self._current(session, native_id)
+        normalized = _plain_json(normalized)
+        if current and (current.taxon_id, current.raw_record, current.normalized_record) == (taxon_id, raw, normalized):
+            return "records_unchanged"
+        self._store(session, taxon_id, raw, normalized, provenance)
+        batch.changed_taxa.add(taxon_id)
+        if current:  # a curator may have moved the record: its former taxon loses these values
+            batch.changed_taxa.add(current.taxon_id)
+        return "records_ingested"
 
     def _store(self, session, taxon_id: str, raw: RawRecord, normalized: NormalizedRecord,
-               provenance: ProvenanceMetadata) -> bool:
-        """Add the record and its field values, unless the current version is the same."""
-        current = self._current(session, provenance.native_id)
-        if current and (current.taxon_id, current.raw_record, current.normalized_record) == (taxon_id, raw, normalized):
-            return False
+               provenance: ProvenanceMetadata) -> None:
+        """Add the record and its field values."""
         now = _now()
         session.add(SourceRecord(
             taxon_id=taxon_id, source_id=self.source_id, raw_record=raw, normalized_record=normalized,
@@ -241,7 +258,6 @@ class IngestionRunner:
                                confidence=confidence, observed_at=now)
             for name, confidence in provenance.field_confidences.items()
         )
-        return True
 
     def _current(self, session: Session, native_id: str) -> SourceRecord | None:
         return session.scalar(
@@ -310,6 +326,7 @@ class IngestionRunner:
                     outcome = self._guarded(session, batch, raw, lambda n=native_id, r=raw: self._refile(session, batch, n, r))
                     if outcome == "records_ingested":
                         batch.counts["records_released_from_pending"] += 1
+                self._recompute(session, batch)
             self._committed(report, batch)
 
     def _refile(self, session: Session, batch: _Batch, native_id: str, held: RawRecord) -> str:

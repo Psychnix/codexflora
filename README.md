@@ -49,6 +49,7 @@ Shortcuts, run from the repository root:
 | `make migrate-new name=<short_name>` | create a migration from model changes |
 | `make migrate-current` | show the revision the database is at |
 | `make load-wfo` | download World Flora Online (about 125 MB) and load it into an empty, migrated database; `LIMIT=1000` loads only the first 1000 taxa. Names WFO has not checked are loaded with `taxonomic_status = 'unchecked'` |
+| `make recompute` | recompute all recommended values, needed after a change to the policies |
 | `make api` | run the HTTP API on `http://127.0.0.1:8000` (this machine only); documentation at `/docs` |
 | `curl -X POST localhost:8000/v1/lookup -H 'Content-Type: application/json' -d '{"query": "Lavandula angustifolia"}'` | example: find the taxon for a name |
 | `curl localhost:8000/v1/taxa/wfo-0000224116` | example: the full record of one plant |

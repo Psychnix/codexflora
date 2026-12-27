@@ -3,6 +3,7 @@
 ``throwaway_database`` creates a fresh, empty database per test and drops it afterwards, so tests never
 touch the dev database. ``migrated_engine`` is the same database upgraded to the newest migration.
 """
+import time
 import uuid
 from pathlib import Path
 
@@ -21,6 +22,20 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def _libpq(url):
     return url.render_as_string(hide_password=False).replace("postgresql+psycopg://", "postgresql://", 1)
+
+
+def _drop_database(admin, name):
+    drop = sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name))
+    with psycopg.connect(admin, autocommit=True) as conn:
+        for attempt in range(10):
+            try:
+                conn.execute(drop)
+                return
+            except psycopg.errors.InsufficientPrivilege:
+                # An autovacuum worker is in the database, and we may not end it. It leaves by itself.
+                if attempt == 9:
+                    raise
+                time.sleep(0.5)
 
 
 @pytest.fixture
@@ -47,8 +62,7 @@ def throwaway_database(monkeypatch):
     try:
         yield test_url
     finally:
-        with psycopg.connect(admin, autocommit=True) as conn:
-            conn.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name)))
+        _drop_database(admin, name)
 
 
 @pytest.fixture

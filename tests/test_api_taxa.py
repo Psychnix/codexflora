@@ -70,7 +70,7 @@ def test_every_field_of_the_schema_is_present_and_unknown_ones_are_null(client):
             "source_license": "CC0-1.0", "ingested_at_iso": "2027-01-01T00:00:00Z",
             "fields_contributed": ["scientific_name", "species_epithet"],
         }],
-        "confidence_per_field": {}, "manual_overrides": [],
+        "confidence_per_field": {}, "confidence_per_element": {}, "conflicts": {}, "manual_overrides": [],
         "last_updated_iso": "2027-01-01T00:00:00Z", "schema_version": "1.0.0",
     }
 
@@ -128,8 +128,9 @@ def test_dataset_version_is_the_newest_release(client):
     assert _get(client)["dataset_version"] == "0.1.0"
 
 
-def test_synonym_id_names_the_accepted_taxon(client):
-    response = client.get("/v1/taxa/wfo-9")
+@pytest.mark.parametrize("path", ["", "/provenance"])
+def test_synonym_id_names_the_accepted_taxon(client, path):
+    response = client.get(f"/v1/taxa/wfo-9{path}")
     assert response.status_code == 404
     error = response.json()["error"]
     assert (error["code"], error["detail"]) == ("taxon_not_found", {"taxon_id": "wfo-9", "accepted_taxon_id": "wfo-1"})

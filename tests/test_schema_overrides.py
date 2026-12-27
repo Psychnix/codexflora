@@ -1,5 +1,6 @@
 """DS0.5: normalized_fields, manual_overrides and provenance_field_log (Plant Dataset Subprogram §5.2, §5.3)."""
 import uuid
+from datetime import datetime, timezone
 
 import pytest
 from sqlalchemy import text
@@ -99,11 +100,12 @@ def test_manual_override_can_be_superseded_by_a_later_one(session):
     first = _override(new_value=-26.0)
     session.add(first)
     session.commit()
+    first.superseded_at = datetime.now(timezone.utc)  # first: only one may be in force at a time (DS0.16b)
+    session.flush()
     second = _override(previous_value=-26.0, new_value=-28.0, rationale="RHS confirms")
     session.add(second)
-    session.commit()
+    session.flush()
     first.superseded_by = second.override_id
-    first.superseded_at = second.timestamp
     session.commit()
     session.refresh(first)
     assert first.superseded_by == second.override_id
