@@ -3,12 +3,13 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 from plant_dataset.adapters.registry import SOURCES
 from plant_dataset.api.main import app
 from plant_dataset.db.models import ManualOverride, NormalizedField, ProvenanceFieldLog, SourceRecord, Taxon
 from plant_dataset.db.session import dispose_engines, get_session
-from plant_dataset.ingestion.recompute import recompute_for_taxon
+from plant_dataset.ingestion.recompute import recompute_all, recompute_for_taxon
 from plant_dataset.ingestion.runner import IngestionRunner
 from tests.test_ingestion_runner import FakeAdapter
 
@@ -87,7 +88,44 @@ def test_reverted_correction_no_longer_counts():
     assert _recompute()[1] == {"water": "low"}
 
 
-def test_correction_works_without_any_source_and_for_traits_without_a_policy():
+def test_contradiction_is_stored_until_it_is_settled():
+    _claim("a", sun=["full"])
+    _claim("b", sun=["shade"])
+    _recompute()
+
+    def stored():
+        with get_session() as session:
+            return session.scalars(select(Taxon.conflicts).where(Taxon.conflicts != {})).all()
+
+    assert stored() == [{"sun": {"a": [["full"]], "b": [["shade"]]}}]
+    _override("sun", ["partial"])
+    assert _recompute()[0].changed and stored() == []
+
+
+def _tags():
+    record, confidence = _recompute()[1:]
+    return record["style_aesthetics"], record["style_aesthetics_confidence"], confidence["style_aesthetics"]
+
+
+def test_style_tags_with_their_confidence():
+    _claim("a", "medium", style_aesthetics=["mediterranean", "coastal"], style_aesthetics_confidence={"coastal": "low"})
+    _claim("b", "medium", style_aesthetics=["mediterranean"])
+    assert _tags() == (["mediterranean", "coastal"], {"mediterranean": "high", "coastal": "low"}, "low")
+    _override("style_aesthetics", ["mediterranean", "xeric"])
+    assert _tags() == (["mediterranean", "xeric"], {"mediterranean": "high", "xeric": "high"}, "high")
+    _override("style_aesthetics_confidence", {"xeric": "low", "alpine": "high"})  # alpine is no tag of this plant
+    assert _tags()[1] == {"mediterranean": "high", "xeric": "low"}
+
+
+def test_recompute_all_covers_every_taxon_with_traits():
+    _claim("a", water="low")
+    _claim("a", _taxon="t-2", _native="2", water="high")
+    assert recompute_all() == {"changed": 2}
+    _override("toxic", "yes")
+    assert recompute_all() == {"failed": 1, "unchanged": 1}
+
+
+def test_correction_works_without_any_source():
     names = [{"locale": "de", "name": "Lavendel"}]
     _override("common_names", names)
     assert _recompute()[1] == {"common_names": names}
@@ -152,10 +190,7 @@ def test_unknown_taxon():
 def test_from_import_to_api(monkeypatch):
     monkeypatch.setitem(SOURCES, "fake", FakeAdapter)
     raw = {"id": "1", "name": "Lavandula angustifolia", "height": "0.6", "extra": {"toxic": False}}
-    changed = set()
-    assert IngestionRunner(FakeAdapter(raw), on_taxa_changed=changed.update).run().status == "succeeded"
-    for taxon_id in changed:
-        _recompute(taxon_id)
+    assert IngestionRunner(FakeAdapter(raw)).run().status == "succeeded"
     record = TestClient(app).get("/v1/taxa/t-1").json()
     assert (record["mature_height_m"], record["toxic"], record["thorns_or_spines"]) == (0.6, False, None)
     assert record["confidence_per_field"] == {"mature_height_m": "medium", "toxic": "low"}

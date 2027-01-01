@@ -140,6 +140,11 @@ class Taxon(_Strict):
     # Provenance and quality
     sources: list[SourceRef]
     confidence_per_field: dict[str, Confidence]
+    # For lists: how sure each entry is. The list as a whole is as sure as its least sure entry.
+    # (style_aesthetics has its own field for this, style_aesthetics_confidence.)
+    confidence_per_element: dict[str, dict[str, Confidence]]
+    # Fields that are null because the sources contradict each other: {field: {source id: [values]}}.
+    conflicts: dict[str, dict[str, list[Any]]]
     manual_overrides: list[Override]
     last_updated_iso: datetime
     schema_version: str
@@ -147,7 +152,8 @@ class Taxon(_Strict):
 
 
 # Filled in by the dataset itself, never by a source.
-_NOT_FROM_SOURCES = {"synonyms", "sources", "confidence_per_field", "manual_overrides", "last_updated_iso",
+_NOT_FROM_SOURCES = {"synonyms", "sources", "confidence_per_field", "confidence_per_element", "conflicts",
+                     "manual_overrides", "last_updated_iso",
                      "schema_version", "dataset_version"}
 
 

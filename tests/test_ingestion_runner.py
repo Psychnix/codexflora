@@ -6,6 +6,7 @@ from plant_dataset.adapters.base import SourceAdapter
 from plant_dataset.adapters.wfo import WfoAdapter
 from plant_dataset.db.models import (
     IngestionRun,
+    ManualOverride,
     PendingResolution,
     ProvenanceFieldLog,
     SourceRecord,
@@ -273,15 +274,43 @@ def test_bad_record_does_not_harm_its_batch(database, bad, kind):
     assert report.errors_by_kind == {kind: 1} and report.records_ingested == 2 == len(_stored())
 
 
-def test_changed_taxa_are_announced_after_commit(database):
-    seen = []
+def _recommended(taxon_id):
+    with get_session() as session:
+        return session.get(Taxon, taxon_id).recommended_record
 
-    def changed(taxa):
-        seen.append((taxa, len(_stored())))
 
-    _run(LAVENDER, ROSEMARY, UNKNOWN, on_taxa_changed=changed)
-    _run(LAVENDER, full=True, on_taxa_changed=changed)
-    assert seen == [({"t-lavender", "t-rosemary"}, 2)]
+def test_import_updates_the_recommended_values(database):
+    report = _run(LAVENDER, ROSEMARY, UNKNOWN)
+    assert _recommended("t-lavender") == {"mature_height_m": 0.6}
+    assert (report.taxa_recomputed, report.taxa_with_conflicts) == (2, 0)
+    assert _run(LAVENDER, full=True).taxa_recomputed == 0
+    _run({**LAVENDER, "height": "0.7"})
+    assert _recommended("t-lavender") == {"mature_height_m": 0.7}
+
+
+def test_moved_record_updates_both_taxa(database):
+    _run(UNKNOWN)
+    _decide("Ignota planta", "match", "t-lavender")
+    _run()
+    assert _recommended("t-lavender") == {"mature_height_m": 9}
+    _decide("Ignota planta", "match", "t-rosemary")
+    assert _run().taxa_recomputed == 2
+    assert (_recommended("t-lavender"), _recommended("t-rosemary")) == ({}, {"mature_height_m": 9})
+
+
+def test_failed_recomputation_is_reported_and_keeps_the_import(database):
+    with get_session() as session:  # a correction no function would accept
+        session.add(ManualOverride(taxon_id="t-lavender", field="toxic", new_value="yes", curator_id="operator"))
+    report = _run(LAVENDER, ROSEMARY)
+    assert report.status == "completed_with_errors" and report.records_ingested == 2 == len(_stored())
+    assert report.errors_by_kind == {"recommended values not computed": 1} and report.taxa_recomputed == 1
+    assert "t-lavender" in report.warnings[0] and "toxic" in report.warnings[0]
+    assert _recommended("t-rosemary") == {"mature_height_m": 1.5}
+
+
+def test_contradictions_are_counted(database):
+    report = _run({**LAVENDER, "extra": {"sun": ["full"]}}, {**LAVENDER, "id": "11", "extra": {"sun": ["shade"]}})
+    assert report.taxa_with_conflicts == 1
 
 
 def test_one_run_per_source_at_a_time(database):

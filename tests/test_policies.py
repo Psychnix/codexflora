@@ -1,18 +1,19 @@
 """DS0.16a: each conflict policy with sources that disagree. All values are made up."""
 import pytest
 
-from plant_dataset.ingestion.policies import CONFLICT, POLICIES, UNKNOWN, WITHOUT_POLICY, Claim, Decision, usda_zone
+from plant_dataset.ingestion.policies import CONFLICT, POLICIES, UNKNOWN, Claim, Decision, usda_zone
 from plant_dataset.schema.taxon import Taxon, check_fields
 
 TAXONOMY = {"taxon_id", "scientific_name", "scientific_name_authority", "family", "genus", "species_epithet",
             "infraspecific_epithet", "rank", "taxonomic_status", "cultivar_of", "parents_if_hybrid", "synonyms"}
-BOOKKEEPING = {"sources", "confidence_per_field", "manual_overrides", "last_updated_iso", "schema_version",
+DERIVED = {"style_aesthetics_confidence"}  # from style_aesthetics
+BOOKKEEPING = {"sources", "confidence_per_field", "confidence_per_element", "conflicts", "manual_overrides", "last_updated_iso", "schema_version",
                "dataset_version"}
 
 
 def test_every_field_of_the_schema_is_covered_once():
-    assert set(POLICIES) | set(WITHOUT_POLICY) | TAXONOMY | BOOKKEEPING == set(Taxon.model_fields)
-    assert not set(POLICIES) & (set(WITHOUT_POLICY) | TAXONOMY | BOOKKEEPING)
+    assert set(POLICIES) | DERIVED | TAXONOMY | BOOKKEEPING == set(Taxon.model_fields)
+    assert not set(POLICIES) & (DERIVED | TAXONOMY | BOOKKEEPING)
 
 
 def _decide(field, *claims):
@@ -85,6 +86,41 @@ def test_confidence_comes_from_the_sources_behind_the_value():
     assert _decide("cold_hardiness_c", (-8, "low"), (-15, "high")) == Decision(-8, "low")
     assert _decide("cold_hardiness_c", (-8, "low"), (-8, "medium"), (-15, "high")) == Decision(-8, "medium")
     assert _decide("toxic", (True, "low"), (False, "high")) == Decision(True, "low")
+
+
+def test_union_keeps_the_confidence_of_each_entry():
+    decision = _decide("flower_color", (["violet", "blue"], "low"), (["blue"], "high"))
+    assert decision == Decision(["violet", "blue"], "low", elements={"violet": "low", "blue": "high"})
+
+
+def test_style_tags_gain_a_level_when_sources_agree():
+    claims = [Claim("a", ["mediterranean", "coastal"], "medium", {"mediterranean": "low"}),
+              Claim("b", ["mediterranean", "xeric"], "low"), Claim("b", ["xeric"], "low")]
+    decision = POLICIES["style_aesthetics"](claims)
+    # mediterranean: low + agreement; coastal: the source's field confidence; xeric: one source, twice.
+    assert decision.elements == {"mediterranean": "medium", "coastal": "medium", "xeric": "low"}
+    assert decision.confidence == "low"
+    top = POLICIES["style_aesthetics"]([Claim("a", ["alpine"], "high"), Claim("b", ["alpine"], "high")])
+    assert top.elements == {"alpine": "high"}
+
+
+def test_common_names_are_merged_by_language():
+    def names(*pairs):
+        return [{"locale": locale, "name": name} for locale, name in pairs]
+
+    decision = _decide("common_names",
+                       (names(("en", "lavender"), ("de", "Lavendel"), ("en", "True Lavender")), "low", "a"),
+                       (names(("en", "Lavender "), ("fr", " ")), "high", "b"),
+                       (names(("en", "Garden lavender")), "medium", "c"))
+    assert decision.value == [
+        {"locale": "de", "name": "Lavendel", "source": "a"},
+        {"locale": "en", "name": "Lavender", "source": "b"},  # two sources; spelling of the surer one
+        {"locale": "en", "name": "Garden lavender", "source": "c"},
+        {"locale": "en", "name": "True Lavender", "source": "a"},
+    ]
+    assert decision.confidence == "low"
+    check_fields({"common_names": decision.value})
+    assert _decide("common_names", names(("de", " "))) == UNKNOWN
 
 
 @pytest.mark.parametrize("celsius, zone", [

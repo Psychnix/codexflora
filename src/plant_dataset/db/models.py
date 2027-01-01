@@ -61,6 +61,8 @@ class Taxon(Base):
     taxonomic_status: Mapped[str] = mapped_column(Text, server_default=text("'accepted'"))
     # The computed recommended values (§8), filled from DS0.16 on.
     recommended_record: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    # Fields the sources contradict each other on: {field: {source id: [values]}}. Added in DS0.16b.
+    conflicts: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
     schema_version: Mapped[str] = mapped_column(Text)
     last_updated: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=func.now())
 
@@ -72,6 +74,8 @@ class Taxon(Base):
             "taxonomic_status IN (" + ", ".join(f"'{s}'" for s in TAXONOMIC_STATUSES) + ")",
             name="taxonomic_status_allowed",
         ),
+        # The curator's list of contradictions; only the few taxa that have any are in it.
+        Index("ix_taxa_with_conflicts", "taxon_id", postgresql_where=text("conflicts <> '{}'::jsonb")),
         # §5.3: taxonomic browsing. Also serves family-only queries.
         Index("ix_taxa_family_genus", "family", "genus"),
         # §5.2 marks genus and rank as indexed.
@@ -152,6 +156,7 @@ class NormalizedField(Base):
     field_name: Mapped[str] = mapped_column(Text, primary_key=True)
     field_value: Mapped[dict | list | str | int | float | bool] = mapped_column(JSONB)
     confidence: Mapped[str] = mapped_column(Text)
+    element_confidence: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))  # lists: {entry: confidence}
 
     __table_args__ = (
         CheckConstraint(_CONFIDENCE_CHECK, name="confidence_allowed"),
@@ -194,6 +199,9 @@ class ManualOverride(Base):
     __table_args__ = (
         # Not in spec §5.3; added in DS0.5: per-taxon reads of overrides (user-approved, as in DS0.4).
         Index("ix_manual_overrides_taxon_id_field", "taxon_id", "field"),
+        # At most one correction in force per taxon and field (DS0.16b).
+        Index("uq_manual_overrides_active", "taxon_id", "field", unique=True,
+              postgresql_where=text("superseded_at IS NULL")),
     )
 
 
