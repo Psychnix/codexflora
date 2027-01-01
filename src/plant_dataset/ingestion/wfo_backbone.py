@@ -14,15 +14,18 @@ lack a family or genus. Everything else is counted by reason.
 import json
 import re
 import time
+import uuid
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Annotated
 
 import typer
-from sqlalchemy import Connection, Engine, text
+from sqlalchemy import Connection, Engine, insert, text
 
 from plant_dataset.adapters.wfo import LOADED_RANKS, WfoAdapter, download, has_replaced_characters
+from plant_dataset.db.models import IngestionRun
 from plant_dataset.db.session import get_engine
 
 
@@ -61,6 +64,7 @@ def _name_key(parsed: dict) -> tuple[str, str]:
 def load_backbone(adapter: WfoAdapter, engine: Engine, limit: int | None = None) -> LoadReport:
     """Load the archive in one transaction: either all of it is stored or nothing."""
     report = LoadReport()
+    started_at = datetime.now(timezone.utc)
     records: list[tuple[str, str, str]] = []  # taxon_id, raw JSON, normalized JSON
     synonyms: list[tuple] = []
     taxon_ids: set[str] = set()
@@ -152,6 +156,12 @@ def load_backbone(adapter: WfoAdapter, engine: Engine, limit: int | None = None)
         ))
         for table in ("taxa", "source_records", "taxon_synonyms"):
             connection.execute(text(f"ANALYZE {table}"))
+        # Like every other import, so that the database knows which release it holds (decision D7).
+        connection.execute(insert(IngestionRun).values(
+            run_id=uuid.uuid4(), source_id=adapter.SOURCE_ID, source_version=adapter.source_version,
+            status="succeeded", started_at=started_at, ended_at=datetime.now(timezone.utc),
+            record_limit=limit, report=vars(report),
+        ))
     return report
 
 

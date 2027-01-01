@@ -53,7 +53,13 @@ Shortcuts, run from the repository root:
 | `make api` | run the HTTP API on `http://127.0.0.1:8000` (this machine only); documentation at `/docs` |
 | `curl -X POST localhost:8000/v1/lookup -H 'Content-Type: application/json' -d '{"query": "Lavandula angustifolia"}'` | example: find the taxon for a name |
 | `curl localhost:8000/v1/taxa/wfo-0000224116` | example: the full record of one plant |
+| `make backup` | write the curator's corrections and decisions to a private folder (`BACKUP_DIR`) |
+| `make backup-check` | show what is not backed up yet |
+| `make restore` | load that backup into a rebuilt database |
 | `make test` | run the tests |
+
+To rebuild the database from scratch: `make db`, `make migrate-up`, `make load-wfo`, `make restore`, then
+import the other sources.
 
 ## Layout
 

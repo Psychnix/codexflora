@@ -132,6 +132,16 @@ def test_limit_loads_first_taxa_and_only_their_synonyms(adapter, migrated_engine
     assert report.skipped["over the limit"] == 2
 
 
+@pytest.mark.parametrize("limit", [None, 3])
+def test_load_records_the_release(adapter, migrated_engine, limit):
+    load_backbone(adapter, migrated_engine, limit)
+    with migrated_engine.connect() as connection:
+        run = connection.execute(text("SELECT source_id, source_version, status, record_limit, report "
+                                      "FROM ingestion_runs")).one()
+    assert run[:4] == ("wfo", "2026-12", "succeeded", limit)
+    assert run.report["taxa"] == (limit or 5)
+
+
 def test_second_load_is_refused(adapter, migrated_engine):
     load_backbone(adapter, migrated_engine)
     with pytest.raises(BackboneAlreadyLoaded):
